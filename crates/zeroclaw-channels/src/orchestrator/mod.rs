@@ -14057,6 +14057,23 @@ fn build_channel_by_id(
                     let alias = alias.clone();
                     Arc::new(move || cfg_arc.read().channel_external_peers("lark", &alias))
                 };
+                let attachment_limits_resolver: Arc<
+                    dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+                > = {
+                    let cfg_arc = config_arc.clone();
+                    let alias = alias.clone();
+                    Arc::new(move || {
+                        let guard = cfg_arc.read();
+                        match guard.channels.lark.get(&alias) {
+                            Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                                cfg.max_image_bytes,
+                                cfg.max_file_bytes,
+                                cfg.max_audio_bytes,
+                            ),
+                            None => crate::lark::LarkAttachmentLimits::default(),
+                        }
+                    })
+                };
                 Ok(Arc::new(
                     LarkChannel::from_config(lk, alias, peer_resolver)
                         .with_workspace_dir(one_shot_channel_workspace_dir(
@@ -14067,6 +14084,7 @@ fn build_channel_by_id(
                         .with_ack_reactions(
                             lk.ack_reactions.unwrap_or(config.channels.ack_reactions),
                         )
+                        .with_attachment_limits_resolver(attachment_limits_resolver)
                         .with_streaming(lk.stream_mode, lk.draft_update_interval_ms),
                 ))
             }
@@ -16082,6 +16100,26 @@ fn collect_configured_channels_with_authority(
             Arc::new(move || cfg_arc.read().channel_external_peers("lark", &alias))
         };
         let display_name = if lk.use_feishu { "Feishu" } else { "Lark" };
+        // Resolve inbound attachment byte limits from canonical live config
+        // per download, so published changes
+        // take effect without rebuilding or restarting the channel handle.
+        let attachment_limits_resolver: Arc<
+            dyn Fn() -> crate::lark::LarkAttachmentLimits + Send + Sync,
+        > = {
+            let cfg_arc = config_arc.clone();
+            let alias = alias.clone();
+            Arc::new(move || {
+                let guard = cfg_arc.read();
+                match guard.channels.lark.get(&alias) {
+                    Some(cfg) => crate::lark::LarkAttachmentLimits::from_optional(
+                        cfg.max_image_bytes,
+                        cfg.max_file_bytes,
+                        cfg.max_audio_bytes,
+                    ),
+                    None => crate::lark::LarkAttachmentLimits::default(),
+                }
+            })
+        };
         channels.push(ConfiguredChannel {
             display_name,
             alias: Some(alias.clone()),
@@ -16091,6 +16129,7 @@ fn collect_configured_channels_with_authority(
                     .with_approval_timeout_secs(lk.approval_timeout_secs)
                     .with_per_user_session(lk.per_user_session)
                     .with_ack_reactions(lk.ack_reactions.unwrap_or(config.channels.ack_reactions))
+                    .with_attachment_limits_resolver(attachment_limits_resolver)
                     .with_streaming(lk.stream_mode, lk.draft_update_interval_ms)
                     .with_transcription_manager(
                         config.transcription.clone(),
