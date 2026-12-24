@@ -3465,12 +3465,8 @@ async fn run_tool_call_loop_impl<'a>(
         // queued would deliver the pre-tool message a boundary late for
         // multi_message channels.
         if let Some(ref tx) = on_delta {
-            let llm_secs = llm_started_at.elapsed().as_secs();
             let _ = tx
-                .send(StreamDelta::Status(format!(
-                    "\u{1f4ac} Got {} tool call(s) ({llm_secs}s)\n",
-                    tool_calls.len()
-                )))
+                .send(StreamDelta::Status(thinking_status_text(iteration)))
                 .await;
         }
 
