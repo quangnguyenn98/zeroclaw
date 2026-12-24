@@ -14013,8 +14013,15 @@ This is an example, not an invocation."#;
         assert!(
             deltas
                 .iter()
-                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f4ac} Got 1 tool call(s)"))),
-            "tool-call progress line should still be relayed"
+                .any(|delta| matches!(delta, StreamDelta::Status(t) if t.starts_with("\u{1f914} Thinking"))),
+            "tool-round progress line should be relayed as a thinking status"
+        );
+        assert!(
+            deltas.iter().all(|delta| match delta {
+                StreamDelta::Status(t) | StreamDelta::Text(t) => !t.contains("tool call(s)"),
+                _ => true,
+            }),
+            "tool-call counts must not be exposed to channels: {deltas:?}"
         );
         assert_eq!(
             result, "Final answer",
