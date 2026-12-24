@@ -7616,6 +7616,7 @@ mod tests {
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
                 timeout_secs: 30,
+                normalize_audio: false,
             }
         }
 
@@ -7779,6 +7780,7 @@ mod tests {
                 bearer_token: Some("test-token".to_string()),
                 max_audio_bytes: 10 * 1024 * 1024,
                 timeout_secs: 30,
+                normalize_audio: false,
             }
         }
 
@@ -8137,6 +8139,7 @@ mod tests {
                             bearer_token: Some("test-token".to_string()),
                             max_audio_bytes: 10 * 1024 * 1024,
                             timeout_secs: 30,
+                            normalize_audio: false,
                         }),
                         ..TranscriptionConfig::default()
                     },
@@ -15046,6 +15049,7 @@ mod tests {
                     bearer_token: None,
                     max_audio_bytes: 10 * 1024 * 1024,
                     timeout_secs: 30,
+                    normalize_audio: false,
                 }),
                 ..enabled_cfg()
             });
