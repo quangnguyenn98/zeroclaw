@@ -9,6 +9,8 @@ mod agent_memory_auto_recall;
 mod agents_export_cli;
 #[cfg(feature = "agent-runtime")]
 mod auth_usage_cli;
+#[cfg(feature = "agent-runtime")]
+mod channel_identity_history;
 #[cfg(all(feature = "agent-runtime", not(feature = "gateway")))]
 mod cli_only_build;
 #[cfg(all(feature = "agent-runtime", unix))]
@@ -58,6 +60,8 @@ mod schema_export_feature_graph;
 mod security;
 mod skills_bundle_cli;
 #[cfg(feature = "agent-runtime")]
+mod sop_list_cli;
+#[cfg(feature = "agent-runtime")]
 mod status_memory_cli;
 #[cfg(feature = "agent-runtime")]
 mod verifiable_intent_notice_visibility;
@@ -68,3 +72,6 @@ mod whatsapp_webhook_security;
 mod plugin_info_cli;
 #[cfg(feature = "plugins-wasm")]
 mod plugin_update_cli;
+
+#[cfg(all(windows, feature = "plugins-wasm"))]
+mod plugin_registry_windows_cli;

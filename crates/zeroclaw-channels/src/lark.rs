@@ -15,7 +15,7 @@ use tokio::fs;
 use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 use uuid::Uuid;
-use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
+use zeroclaw_api::channel::{Channel, ChannelMessage, InboundAck, SendMessage};
 use zeroclaw_config::pairing::constant_time_eq;
 use zeroclaw_config::schema::StreamMode;
 
@@ -216,14 +216,263 @@ const LARK_IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum file size we will download and present as text (512 KiB).
 const LARK_FILE_MAX_BYTES: usize = 512 * 1024;
 
-/// Image MIME types we support for inline base64 encoding.
-const LARK_SUPPORTED_IMAGE_MIMES: &[&str] = &[
-    "image/png",
-    "image/jpeg",
-    "image/gif",
-    "image/webp",
-    "image/bmp",
+/// Maximum UTF-8 bytes of a text file to inline directly in the message body.
+/// Larger text files (up to `limits.max_file_bytes`) are persisted to `lark_files/`
+/// alongside the truncated preview when `workspace_dir` is configured.
+const LARK_TEXT_INLINE_MAX_BYTES: usize = 50_000;
+
+/// Workspace subdirectory used for persisted inbound Lark/Feishu attachments.
+const LARK_FILES_SUBDIR: &str = "lark_files";
+
+/// Upper bound on a generated filename inside `lark_files/` (below POSIX NAME_MAX).
+const LARK_SAVED_NAME_MAX_BYTES: usize = 200;
+
+/// Upper bound on each sanitized identifier segment (`message_id` / resource key).
+const LARK_SAVED_STEM_PART_MAX_CHARS: usize = 24;
+
+/// Live-resolved inbound attachment byte limits for a Lark/Feishu channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LarkAttachmentLimits {
+    pub max_image_bytes: usize,
+    pub max_file_bytes: usize,
+    pub max_audio_bytes: u64,
+}
+
+impl Default for LarkAttachmentLimits {
+    fn default() -> Self {
+        Self {
+            max_image_bytes: LARK_IMAGE_MAX_BYTES,
+            max_file_bytes: LARK_FILE_MAX_BYTES,
+            max_audio_bytes: MAX_LARK_AUDIO_BYTES,
+        }
+    }
+}
+
+impl LarkAttachmentLimits {
+    pub fn from_optional(
+        max_image_bytes: Option<usize>,
+        max_file_bytes: Option<usize>,
+        max_audio_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            max_image_bytes: max_image_bytes.unwrap_or(LARK_IMAGE_MAX_BYTES),
+            max_file_bytes: max_file_bytes.unwrap_or(LARK_FILE_MAX_BYTES),
+            max_audio_bytes: max_audio_bytes.unwrap_or(MAX_LARK_AUDIO_BYTES),
+        }
+    }
+}
+
+/// Supported image MIME types and their saved-file extensions. This is the
+/// single source for both support checks and generated image filenames.
+const LARK_SUPPORTED_IMAGE_MIMES: &[(&str, &str)] = &[
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/gif", "gif"),
+    ("image/webp", "webp"),
+    ("image/bmp", "bmp"),
 ];
+
+fn lark_image_extension(mime: &str) -> Option<&'static str> {
+    LARK_SUPPORTED_IMAGE_MIMES
+        .iter()
+        .find_map(|(supported, ext)| (*supported == mime).then_some(*ext))
+}
+
+fn lark_stem_part(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(max_chars)
+        .collect()
+}
+
+/// Build a collision-resistant ASCII prefix from `(message_id, resource_key)`.
+fn lark_storage_prefix(message_id: &str, resource_key: &str) -> String {
+    use std::fmt::Write as _;
+
+    let msg_part = lark_stem_part(message_id, LARK_SAVED_STEM_PART_MAX_CHARS);
+    let key_part = lark_stem_part(resource_key, LARK_SAVED_STEM_PART_MAX_CHARS);
+    let mut hasher = Sha256::new();
+    hasher.update(message_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(resource_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex_digest = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        let _ = write!(hex_digest, "{byte:02x}");
+    }
+    match (msg_part.is_empty(), key_part.is_empty()) {
+        (true, true) => format!("lark-{hex_digest}"),
+        (false, true) => format!("{msg_part}-{hex_digest}"),
+        (true, false) => format!("{key_part}-{hex_digest}"),
+        (false, false) => format!("{msg_part}_{key_part}-{hex_digest}"),
+    }
+}
+
+/// Strip directory separators, marker brackets, control characters, and
+/// leading dots from a sender-supplied attachment filename, bounding length
+/// without splitting UTF-8 characters while preserving short extensions.
+fn sanitize_lark_file_name(file_name: &str, max_bytes: usize) -> String {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '[' | ']' | '`') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_start_matches('.');
+    if cleaned.is_empty() {
+        return "attachment".to_string();
+    }
+    if cleaned.len() <= max_bytes {
+        return cleaned.to_string();
+    }
+    let ext = Path::new(cleaned)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 10 && e.len() < max_bytes)
+        .map(|e| format!(".{e}"))
+        .unwrap_or_default();
+    let keep = cleaned.floor_char_boundary(max_bytes.saturating_sub(ext.len()));
+    format!("{}{ext}", cleaned.get(..keep).unwrap_or_default())
+}
+
+/// Extension for the markdown preview fence of an inline text attachment.
+/// Only short ASCII alphanumeric extensions are emitted so sender-controlled
+/// text cannot inject fence syntax.
+fn lark_preview_extension(safe_name: &str) -> &str {
+    safe_name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| {
+            !ext.is_empty() && ext.len() <= 10 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+        .unwrap_or("text")
+}
+
+/// Create `{workspace_dir}/lark_files` and return its canonical path, refusing
+/// symlinks and any path that resolves outside the workspace.
+async fn lark_files_dir(workspace_dir: &Path) -> std::io::Result<PathBuf> {
+    let save_dir = workspace_dir.join(LARK_FILES_SUBDIR);
+    // Reject a symlink at `lark_files` before `create_dir_all` so even a
+    // dangling symlink cannot create a directory outside the workspace.
+    if let Ok(meta) = fs::symlink_metadata(&save_dir).await
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::other(
+            "lark_files directory must not be a symlink",
+        ));
+    }
+    fs::create_dir_all(&save_dir).await?;
+    let workspace_root = fs::canonicalize(workspace_dir).await?;
+    let save_dir = fs::canonicalize(&save_dir).await?;
+    if !save_dir.starts_with(&workspace_root) {
+        return Err(std::io::Error::other(
+            "lark_files directory resolves outside the workspace",
+        ));
+    }
+    Ok(save_dir)
+}
+
+/// Persist inbound attachment bytes under `{workspace_dir}/lark_files/`,
+/// never overwriting an existing file. Returns `(canonical_path, safe_name)`.
+async fn save_inbound_lark_bytes(
+    workspace_dir: &Path,
+    message_id: &str,
+    resource_key: &str,
+    file_name: &str,
+    data: &[u8],
+) -> std::io::Result<(PathBuf, String)> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let save_dir = lark_files_dir(workspace_dir).await?;
+    let base_prefix = lark_storage_prefix(message_id, resource_key);
+
+    for attempt in 0..100u32 {
+        let prefix = if attempt == 0 {
+            base_prefix.clone()
+        } else {
+            format!("{base_prefix}-{attempt}")
+        };
+        let max_name_bytes = LARK_SAVED_NAME_MAX_BYTES.saturating_sub(prefix.len() + 1);
+        let safe_name = sanitize_lark_file_name(file_name, max_name_bytes);
+        let path = save_dir.join(format!("{prefix}_{safe_name}"));
+        match fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.file_type().is_file() && meta.len() == data.len() as u64 => {
+                if let Ok(existing) = fs::read(&path).await
+                    && existing.as_slice() == data
+                {
+                    // A webhook retry for the same message/resource reuses an
+                    // unmodified completed save, including a numbered copy made
+                    // after an earlier file was edited, instead of accumulating
+                    // more copies.
+                    return Ok((path, safe_name));
+                }
+                continue;
+            }
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let written = async {
+            file.write_all(data).await?;
+            file.flush().await
+        }
+        .await;
+        if let Err(e) = written {
+            drop(file);
+            let _ = fs::remove_file(&path).await;
+            return Err(e);
+        }
+        return Ok((path, safe_name));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free file name for the Lark attachment",
+    ))
+}
+
+enum ReadBytesOutcome {
+    Complete(Vec<u8>),
+    TooLarge,
+}
+
+fn lark_is_image_content_type(content_type: &str) -> bool {
+    content_type
+        .split(';')
+        .next()
+        .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
+}
+
+/// Stream response body bytes up to `max_bytes`, stopping before extending the
+/// buffer past the limit.
+async fn read_lark_body_with_limit(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<ReadBytesOutcome, reqwest::Error> {
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        let remaining = max_bytes.saturating_sub(body.len());
+        if chunk.len() > remaining {
+            return Ok(ReadBytesOutcome::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(ReadBytesOutcome::Complete(body))
+}
 
 /// Returns true when the WebSocket frame indicates live traffic that should
 /// refresh the heartbeat watchdog.
@@ -801,6 +1050,19 @@ struct PendingApproval {
     arguments_summary: String,
 }
 
+/// Per-message inbound fast-ack state: the acknowledgement emoji this instance
+/// posted and the task that posts it, keyed by message id.
+type InboundAckEntry = (String, tokio::task::JoinHandle<()>, Instant);
+
+/// Most inbound fast-ack records kept for messages the orchestrator has not
+/// taken back yet. Above the orchestrator's pending-turn limit (100), so a
+/// message still queued behind a long turn is never evicted; only records for
+/// messages that were never handled are dropped, oldest first.
+const INBOUND_ACK_CAPACITY: usize = 256;
+
+/// Per-message inbound fast-ack state, keyed by message id.
+type InboundAckEmojis = std::sync::Mutex<std::collections::HashMap<String, InboundAckEntry>>;
+
 #[derive(Clone)]
 pub struct LarkChannel {
     app_id: String,
@@ -828,8 +1090,9 @@ pub struct LarkChannel {
     ws_seen_ids: Arc<RwLock<HashMap<String, Instant>>>,
     /// Per-channel proxy URL override.
     proxy_url: Option<String>,
-    /// Workspace root that bounds outbound media marker reads. Resolved by
-    /// the orchestrator from `Config::channel_workspace_dir("lark.<alias>")`.
+    /// Workspace root that bounds outbound media marker reads and inbound
+    /// attachment persistence. The orchestrator sets it only when an enabled
+    /// agent owns `"lark.<alias>"`; approval-only aliases leave it unset.
     workspace_dir: Option<PathBuf>,
     transcription: Option<zeroclaw_config::schema::TranscriptionConfig>,
     transcription_manager: Option<Arc<zeroclaw_providers::transcription::TranscriptionManager>>,
@@ -843,13 +1106,30 @@ pub struct LarkChannel {
     /// `[channels.lark.<alias>].ack_reactions` override, falling back to
     /// `[channels].ack_reactions`. Default `true`.
     ack_reactions: bool,
+    /// Resolves the in-progress acknowledgement emoji for the inbound
+    /// fast-ack from the canonical live config for this instance's alias, per
+    /// message. The orchestrator supplies the same resolver it uses for the
+    /// add/remove lifecycle, so the reaction this channel adds is the one the
+    /// orchestrator later withdraws. An empty result disables the fast-ack.
+    ack_emoji_resolver: Arc<dyn Fn() -> String + Send + Sync>,
     reaction_ids: Arc<tokio::sync::Mutex<std::collections::HashMap<(String, String), String>>>,
+    /// In-progress acknowledgement emoji this instance posted for each inbound
+    /// message, keyed by message id, recorded when the inbound fast-ack is
+    /// scheduled and taken back by the orchestrator before it withdraws the
+    /// acknowledgement. The channel is the canonical source of the emoji it
+    /// actually added, so a configured value that changed between receipt and
+    /// cleanup cannot strand the reaction. Per-message state only; the
+    /// configured emoji still comes from live config at use time.
+    inbound_ack_emojis: Arc<InboundAckEmojis>,
     stream_mode: StreamMode,
     /// Minimum interval between consecutive PATCH edits of the same draft
     /// card. Tunes to Feishu's 5 QPS per-message cap. Set by the
     /// orchestrator from `[channels.lark.<alias>].draft_update_interval_ms`
     /// via [`Self::with_streaming`].
     draft_update_interval_ms: u64,
+    /// Resolver that reads the channel's current inbound attachment byte
+    /// limits from canonical live config on each download.
+    attachment_limits_resolver: Arc<dyn Fn() -> LarkAttachmentLimits + Send + Sync>,
     last_draft_edit: Arc<tokio::sync::Mutex<HashMap<String, Instant>>>,
     #[cfg(test)]
     api_base_override: Option<String>,
@@ -1113,7 +1393,7 @@ async fn handle_lark_http_event(
 
     let messages = state.channel.parse_event_payload_async(&payload).await;
     if !messages.is_empty()
-        && state.channel.ack_reactions
+        && let Some(ack_emoji) = state.channel.ack_emoji()
         && let Some(message_id) = payload
             .pointer("/event/message/message_id")
             .and_then(|m| m.as_str())
@@ -1124,12 +1404,13 @@ async fn handle_lark_http_event(
         // ack target; parse_event_payload_async already filtered
         // out unauthorized senders and non-text payloads.
         let reaction_reply_target = messages[0].reply_target.clone();
-        zeroclaw_spawn::spawn!(async move {
+        let fast_ack_emoji = ack_emoji.clone();
+        let fast_ack_handle = zeroclaw_spawn::spawn!(async move {
             if let Err(e) = <LarkChannel as Channel>::add_reaction(
                 &reaction_channel,
                 &reaction_reply_target,
                 &reaction_message_id,
-                "\u{1F440}",
+                &fast_ack_emoji,
             )
             .await
             {
@@ -1145,6 +1426,9 @@ async fn handle_lark_http_event(
                 );
             }
         });
+        state
+            .channel
+            .record_inbound_ack_emoji(message_id, &ack_emoji, fast_ack_handle);
     }
 
     for msg in messages {
@@ -1228,9 +1512,12 @@ impl LarkChannel {
             approval_timeout_secs: 120,
             per_user_session: false,
             ack_reactions: true,
+            ack_emoji_resolver: Arc::new(|| "\u{1F440}".to_string()),
             reaction_ids: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            inbound_ack_emojis: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             stream_mode: StreamMode::Off,
             draft_update_interval_ms: 1000,
+            attachment_limits_resolver: Arc::new(LarkAttachmentLimits::default),
             last_draft_edit: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             api_base_override: None,
@@ -1265,6 +1552,21 @@ impl LarkChannel {
         ch
     }
 
+    /// Install a resolver that reads the channel's inbound attachment byte
+    /// limits from canonical live config on every download.
+    pub fn with_attachment_limits_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> LarkAttachmentLimits + Send + Sync>,
+    ) -> Self {
+        self.attachment_limits_resolver = resolver;
+        self
+    }
+
+    /// Resolve the current inbound attachment byte limits for this channel.
+    pub fn attachment_limits(&self) -> LarkAttachmentLimits {
+        (self.attachment_limits_resolver)()
+    }
+
     /// Override the default approval timeout (300s) — set by the
     /// orchestrator from `[channels.lark.<alias>].approval_timeout_secs`.
     pub fn with_approval_timeout_secs(mut self, secs: u64) -> Self {
@@ -1284,6 +1586,76 @@ impl LarkChannel {
     pub fn with_ack_reactions(mut self, enabled: bool) -> Self {
         self.ack_reactions = enabled;
         self
+    }
+
+    /// Supply the resolver for the inbound fast-ack emoji. The orchestrator
+    /// passes a closure that reads the canonical live config for this
+    /// instance's alias, so a published change reaches the next message
+    /// without rebuilding the channel.
+    pub fn with_ack_emoji_resolver(
+        mut self,
+        resolver: Arc<dyn Fn() -> String + Send + Sync>,
+    ) -> Self {
+        self.ack_emoji_resolver = resolver;
+        self
+    }
+
+    /// The in-progress acknowledgement emoji to post for the current inbound
+    /// message, resolved from live config. `None` when the fast-ack is disabled
+    /// (`[channels].ack_reactions = false` or the per-alias override) or the
+    /// resolved emoji is empty.
+    fn ack_emoji(&self) -> Option<String> {
+        let emoji = (self.ack_emoji_resolver)();
+        (self.ack_reactions && !emoji.is_empty()).then_some(emoji)
+    }
+
+    /// Record the in-progress acknowledgement emoji this instance is about to
+    /// post for `message_id`, together with the task that posts it. The
+    /// orchestrator takes this back before withdrawing the acknowledgement, so
+    /// it removes exactly the emoji the channel added and can wait for that add
+    /// to finish during cleanup. The record stays until it is taken, however
+    /// long the message waits in a queue; entries for messages the orchestrator
+    /// never handles are bounded by count ([`INBOUND_ACK_CAPACITY`]), not age.
+    fn record_inbound_ack_emoji(
+        &self,
+        message_id: &str,
+        emoji: &str,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        let now = Instant::now();
+        let mut map = self
+            .inbound_ack_emojis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= INBOUND_ACK_CAPACITY
+            && !map.contains_key(message_id)
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, _, recorded))| *recorded)
+                .map(|(id, _)| id.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(message_id.to_string(), (emoji.to_string(), handle, now));
+    }
+
+    /// Take back the in-progress acknowledgement recorded for `message_id`
+    /// without waiting for the channel's own add: the reply path must never
+    /// block on a stalled reaction endpoint. The returned [`InboundAck`] carries
+    /// the emoji the channel actually posted and the task that posts it, so the
+    /// caller can wait for that add during cleanup, before withdrawing. `None`
+    /// when the channel did not fast-ack this message.
+    fn take_inbound_ack(&self, message_id: &str) -> Option<InboundAck> {
+        let entry = self
+            .inbound_ack_emojis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(message_id);
+        let (emoji, handle, _) = entry?;
+        Some(InboundAck {
+            emoji,
+            completion: Some(handle),
+        })
     }
 
     /// Configure the workspace root used to validate local outbound media
@@ -1692,6 +2064,21 @@ impl LarkChannel {
                         seen.insert(lark_msg.message_id.clone(), now);
                     }
 
+                    // Check group mention requirement before downloading/persisting non-post attachments.
+                    // `post` messages are checked after JSON parsing so `post_mentioned_open_ids` are honored.
+                    let bot_open_id = self.resolved_bot_open_id();
+                    if lark_msg.chat_type == "group"
+                        && lark_msg.message_type != "post"
+                        && !should_respond_in_group(
+                            self.mention_only,
+                            bot_open_id.as_deref(),
+                            &lark_msg.mentions,
+                            &[],
+                        )
+                    {
+                        continue;
+                    }
+
                     // Decode content by type (mirrors clawdbot-feishu parsing)
                     let (text, post_mentioned_open_ids) = match lark_msg.message_type.as_str() {
                         "text" => {
@@ -1785,16 +2172,17 @@ impl LarkChannel {
                         continue;
                     }
 
-                    if self.ack_reactions {
+                    if let Some(ack_emoji) = self.ack_emoji() {
                         let reaction_channel = self.clone();
                         let reaction_message_id = lark_msg.message_id.clone();
                         let reaction_reply_target = lark_msg.chat_id.clone();
-                        zeroclaw_spawn::spawn!(async move {
+                        let fast_ack_emoji = ack_emoji.clone();
+                        let fast_ack_handle = zeroclaw_spawn::spawn!(async move {
                             if let Err(e) = <LarkChannel as Channel>::add_reaction(
                                 &reaction_channel,
                                 &reaction_reply_target,
                                 &reaction_message_id,
-                                "\u{1F440}",
+                                &fast_ack_emoji,
                             )
                             .await
                         {
@@ -1813,7 +2201,12 @@ impl LarkChannel {
                             );
                         }
                     });
-                    } // if self.ack_reactions
+                        self.record_inbound_ack_emoji(
+                            &lark_msg.message_id,
+                            &ack_emoji,
+                            fast_ack_handle,
+                        );
+                    } // if let Some(ack_emoji) = self.ack_emoji()
 
                     let channel_msg = ChannelMessage {
                         id: lark_msg.message_id.clone(),
@@ -1985,8 +2378,60 @@ impl LarkChannel {
         Some((text, mentioned_open_ids))
     }
 
-    /// Download an image from the Lark API and return an `[IMAGE:data:...]` marker string.
+    /// Best-effort persistence of inbound attachment bytes to `{workspace_dir}/lark_files/`.
+    async fn persist_inbound_file(
+        &self,
+        message_id: &str,
+        resource_key: &str,
+        file_name: &str,
+        data: &[u8],
+    ) -> Option<(PathBuf, String)> {
+        let workspace_dir = self.workspace_dir.as_deref()?;
+        match save_inbound_lark_bytes(workspace_dir, message_id, resource_key, file_name, data)
+            .await
+        {
+            Ok(saved) => Some(saved),
+            Err(e) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Save)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(::serde_json::json!({
+                            "error": zeroclaw_runtime::security::scrub(&e.to_string()),
+                            "resource_key": resource_key,
+                        })),
+                    "failed to persist inbound Lark attachment to workspace"
+                );
+                None
+            }
+        }
+    }
+
+    async fn persist_image_marker(
+        &self,
+        message_id: &str,
+        resource_key: &str,
+        mime: &str,
+        extension: &str,
+        bytes: &[u8],
+    ) -> String {
+        let synth_name = format!("image.{extension}");
+        if let Some((path, _)) = self
+            .persist_inbound_file(message_id, resource_key, &synth_name, bytes)
+            .await
+        {
+            return format!("[IMAGE:{}]", path.display());
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+        format!("[IMAGE:data:{mime};base64,{encoded}]")
+    }
+
+    /// Download an image from the Lark API and return an `[IMAGE:...]` marker string.
+    /// When `workspace_dir` is configured and saving succeeds, persists under
+    /// `{workspace_dir}/lark_files/` and returns `[IMAGE:<path>]`; otherwise
+    /// falls back to `[IMAGE:data:{mime};base64,...]`.
     async fn download_image_as_marker(&self, message_id: &str, image_key: &str) -> Option<String> {
+        let max_image_bytes = self.attachment_limits().max_image_bytes;
         let url = self.image_resource_url(message_id, image_key);
         let mut retried_token = false;
 
@@ -2055,13 +2500,17 @@ impl LarkChannel {
             }
 
             if let Some(cl) = resp.content_length()
-                && cl > LARK_IMAGE_MAX_BYTES as u64
+                && cl > max_image_bytes as u64
             {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                        .with_attrs(::serde_json::json!({"image_key": image_key, "cl": cl})),
+                        .with_attrs(::serde_json::json!({
+                            "image_key": image_key,
+                            "cl": cl,
+                            "limit": max_image_bytes,
+                        })),
                     "image too large for : bytes exceeds limit"
                 );
                 return None;
@@ -2073,8 +2522,21 @@ impl LarkChannel {
                 .and_then(|v| v.to_str().ok())
                 .map(str::to_string);
 
-            let bytes = match resp.bytes().await {
-                Ok(b) => b,
+            let bytes = match read_lark_body_with_limit(resp, max_image_bytes).await {
+                Ok(ReadBytesOutcome::Complete(b)) => b,
+                Ok(ReadBytesOutcome::TooLarge) => {
+                    ::zeroclaw_log::record!(
+                        WARN,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                            .with_attrs(::serde_json::json!({
+                                "image_key": image_key,
+                                "limit": max_image_bytes,
+                            })),
+                        "image stream exceeded byte limit"
+                    );
+                    return None;
+                }
                 Err(e) => {
                     ::zeroclaw_log::record!(
                         WARN,
@@ -2089,21 +2551,18 @@ impl LarkChannel {
                 }
             };
 
-            if bytes.is_empty() || bytes.len() > LARK_IMAGE_MAX_BYTES {
+            if bytes.is_empty() {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
                         .with_outcome(::zeroclaw_log::EventOutcome::Unknown),
-                    &format!(
-                        "image body empty or too large for {image_key}: {} bytes",
-                        bytes.len()
-                    )
+                    &format!("image body empty for {image_key}")
                 );
                 return None;
             }
 
             let mime = lark_detect_image_mime(content_type.as_deref(), &bytes)?;
-            if !LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str()) {
+            let Some(extension) = lark_image_extension(&mime) else {
                 ::zeroclaw_log::record!(
                     WARN,
                     ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
@@ -2112,15 +2571,20 @@ impl LarkChannel {
                     "unsupported image MIME for"
                 );
                 return None;
-            }
+            };
 
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
+            return Some(
+                self.persist_image_marker(message_id, image_key, &mime, extension, &bytes)
+                    .await,
+            );
         }
     }
 
     /// Download a file from the Lark API and return a text content marker.
-    /// For text-like files, the content is inlined. For binary files, a summary is returned.
+    /// When `workspace_dir` is configured, images, binary files, and text files
+    /// exceeding `LARK_TEXT_INLINE_MAX_BYTES` are persisted under `lark_files/`.
+    /// On missing `workspace_dir` or save failure, falls back to existing
+    /// in-memory markers.
     async fn download_file_as_content(
         &self,
         message_id: &str,
@@ -2177,21 +2641,6 @@ impl LarkChannel {
             return None;
         }
 
-        if let Some(cl) = resp.content_length()
-            && cl > LARK_FILE_MAX_BYTES as u64
-        {
-            ::zeroclaw_log::record!(
-                WARN,
-                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                    .with_attrs(::serde_json::json!({"file_key": file_key, "cl": cl})),
-                "file too large for : bytes exceeds limit"
-            );
-            return Some(format!(
-                "[ATTACHMENT:{file_name} | size={cl} bytes | too large to inline]"
-            ));
-        }
-
         let content_type = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -2199,8 +2648,50 @@ impl LarkChannel {
             .unwrap_or("")
             .to_string();
 
-        let bytes = match resp.bytes().await {
-            Ok(b) => b,
+        let limits = self.attachment_limits();
+        let is_image_content_type = lark_is_image_content_type(&content_type);
+        let max_bytes = if is_image_content_type {
+            limits.max_image_bytes
+        } else {
+            limits.max_file_bytes
+        };
+
+        if let Some(cl) = resp.content_length()
+            && cl > max_bytes as u64
+        {
+            ::zeroclaw_log::record!(
+                WARN,
+                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                    .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                    .with_attrs(::serde_json::json!({
+                        "file_key": file_key,
+                        "cl": cl,
+                        "limit": max_bytes,
+                    })),
+                "file too large for : bytes exceeds limit"
+            );
+            return Some(format!(
+                "[ATTACHMENT:{file_name} | size={cl} bytes | too large to inline]"
+            ));
+        }
+
+        let bytes = match read_lark_body_with_limit(resp, max_bytes).await {
+            Ok(ReadBytesOutcome::Complete(b)) => b,
+            Ok(ReadBytesOutcome::TooLarge) => {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
+                        .with_attrs(::serde_json::json!({
+                            "file_key": file_key,
+                            "limit": max_bytes,
+                        })),
+                    "file stream exceeded byte limit"
+                );
+                return Some(format!(
+                    "[ATTACHMENT:{file_name} | size>{max_bytes} bytes | too large to inline]"
+                ));
+            }
             Err(e) => {
                 ::zeroclaw_log::record!(
                     WARN,
@@ -2226,18 +2717,20 @@ impl LarkChannel {
             return None;
         }
 
-        // If the content is image-like, return as image marker
-        if content_type.starts_with("image/")
-            && bytes.len() <= LARK_IMAGE_MAX_BYTES
+        // If the content is image-like, persist with a marker-safe generated name matching the detected MIME
+        if is_image_content_type
+            && bytes.len() <= limits.max_image_bytes
             && let Some(mime) = lark_detect_image_mime(Some(&content_type), &bytes)
-            && LARK_SUPPORTED_IMAGE_MIMES.contains(&mime.as_str())
+            && let Some(extension) = lark_image_extension(&mime)
         {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            return Some(format!("[IMAGE:data:{mime};base64,{encoded}]"));
+            return Some(
+                self.persist_image_marker(message_id, file_key, &mime, extension, &bytes)
+                    .await,
+            );
         }
 
-        // If the file looks like text, inline it
-        if bytes.len() <= LARK_FILE_MAX_BYTES
+        // If the file looks like text, inline it; persist full bytes when preview truncates
+        if bytes.len() <= limits.max_file_bytes
             && !bytes.contains(&0)
             && (content_type.starts_with("text/")
                 || content_type.contains("json")
@@ -2248,13 +2741,35 @@ impl LarkChannel {
                 || lark_is_text_filename(file_name))
         {
             let text = String::from_utf8_lossy(&bytes);
-            let truncated = lark_inline_text_file_preview(text);
-            let ext = file_name.rsplit('.').next().unwrap_or("text");
-            return Some(format!("[FILE:{file_name}]\n```{ext}\n{truncated}\n```"));
+            let is_truncated = text.len() > LARK_TEXT_INLINE_MAX_BYTES;
+            let preview = lark_inline_text_file_preview(text);
+            let safe_name = sanitize_lark_file_name(file_name, LARK_SAVED_NAME_MAX_BYTES);
+            if is_truncated
+                && let Some((path, saved_name)) = self
+                    .persist_inbound_file(message_id, file_key, file_name, &bytes)
+                    .await
+            {
+                let ext = lark_preview_extension(&saved_name);
+                return Some(format!(
+                    "[Document: {saved_name}] {}\n[FILE:{saved_name}]\n```{ext}\n{preview}\n```",
+                    path.display()
+                ));
+            }
+            let ext = lark_preview_extension(&safe_name);
+            return Some(format!("[FILE:{safe_name}]\n```{ext}\n{preview}\n```"));
         }
 
+        // Binary / non-text file: persist to workspace `lark_files/` when available
+        if let Some((path, safe_name)) = self
+            .persist_inbound_file(message_id, file_key, file_name, &bytes)
+            .await
+        {
+            return Some(format!("[Document: {safe_name}] {}", path.display()));
+        }
+
+        let safe_name = sanitize_lark_file_name(file_name, LARK_SAVED_NAME_MAX_BYTES);
         Some(format!(
-            "[ATTACHMENT:{file_name} | mime={content_type} | size={} bytes]",
+            "[ATTACHMENT:{safe_name} | mime={content_type} | size={} bytes]",
             bytes.len()
         ))
     }
@@ -2349,15 +2864,16 @@ impl LarkChannel {
         }
     }
 
-    async fn stream_audio_bytes(mut resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
-        let mut body = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            body.extend_from_slice(&chunk);
-            if body.len() as u64 > MAX_LARK_AUDIO_BYTES {
-                anyhow::bail!("audio download exceeds {} byte limit", MAX_LARK_AUDIO_BYTES);
+    async fn stream_audio_bytes(&self, resp: reqwest::Response) -> anyhow::Result<Vec<u8>> {
+        let limit = self.attachment_limits().max_audio_bytes;
+        let max_bytes = usize::try_from(limit)
+            .map_err(|_| anyhow::Error::msg("max_audio_bytes exceeds platform usize"))?;
+        match read_lark_body_with_limit(resp, max_bytes).await? {
+            ReadBytesOutcome::Complete(body) => Ok(body),
+            ReadBytesOutcome::TooLarge => {
+                anyhow::bail!("audio download exceeds {limit} byte limit");
             }
         }
-        Ok(body)
     }
 
     async fn download_audio_resource(
@@ -2398,13 +2914,13 @@ impl LarkChannel {
                         resp.status()
                     );
                 }
-                let bytes = Self::stream_audio_bytes(resp).await?;
+                let bytes = self.stream_audio_bytes(resp).await?;
                 return Ok((bytes, inferred_audio_filename(file_key)));
             }
 
             anyhow::bail!("audio download failed: {}", status);
         }
-        let bytes = Self::stream_audio_bytes(resp).await?;
+        let bytes = self.stream_audio_bytes(resp).await?;
         Ok((bytes, inferred_audio_filename(file_key)))
     }
 
@@ -2822,6 +3338,16 @@ impl LarkChannel {
             .and_then(|m| m.as_str())
             .unwrap_or("");
 
+        // Check group mention requirement before downloading/persisting non-post attachments.
+        // `post` messages are checked after JSON parsing so `post_mentioned_open_ids` are honored.
+        let bot_open_id = self.resolved_bot_open_id();
+        if chat_type == "group"
+            && msg_type != "post"
+            && !should_respond_in_group(self.mention_only, bot_open_id.as_deref(), &mentions, &[])
+        {
+            return messages;
+        }
+
         let (text, post_mentioned_open_ids): (String, Vec<String>) = match msg_type {
             "text" => {
                 let extracted = serde_json::from_str::<serde_json::Value>(content_str)
@@ -3070,6 +3596,10 @@ impl Channel for LarkChannel {
 
     async fn stop_typing(&self, _recipient: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    async fn inbound_ack(&self, message_id: &str) -> Option<InboundAck> {
+        self.take_inbound_ack(message_id)
     }
 
     async fn add_reaction(
@@ -4196,8 +4726,8 @@ fn lark_is_text_filename(name: &str) -> bool {
 }
 
 fn lark_inline_text_file_preview(text: Cow<'_, str>) -> String {
-    if text.len() > 50_000 {
-        let end = text.floor_char_boundary(50_000);
+    if text.len() > LARK_TEXT_INLINE_MAX_BYTES {
+        let end = text.floor_char_boundary(LARK_TEXT_INLINE_MAX_BYTES);
         format!("{}...\n[truncated]", text.get(..end).unwrap_or_default())
     } else {
         text.into_owned()
@@ -4499,6 +5029,7 @@ mod tests {
             arguments_summary: "[FILE:report.txt]".into(),
             raw_arguments: None,
             position: None,
+            thread_ts: None,
             strict_session_prompt_approval: true,
         };
         assert!(
@@ -4544,6 +5075,118 @@ mod tests {
 
     fn make_channel() -> LarkChannel {
         make_channel_with_peers(vec!["ou_testuser123".into()])
+    }
+
+    // The inbound fast-ack emoji must be resolved from the canonical live
+    // config per message, not snapshotted at build time: publishing a new
+    // revision has to change what the channel posts without a rebuild.
+    #[test]
+    fn fast_ack_emoji_resolver_reads_live_config() {
+        use zeroclaw_config::live::LiveConfig;
+        use zeroclaw_config::schema::Config;
+
+        let live = LiveConfig::new(Config::default());
+        let handle = live.handle();
+        let ch = make_channel().with_ack_emoji_resolver({
+            let handle = handle.clone();
+            Arc::new(move || handle.read().channels.ack_reaction_in_progress.clone())
+        });
+        assert_eq!(ch.ack_emoji().as_deref(), Some("\u{1F440}"));
+
+        let mut next = Config::default();
+        next.channels.ack_reaction_in_progress = "\u{23F3}".to_string();
+        let revision = live.next_revision().expect("allocate revision");
+        live.publish(revision, next).expect("publish revision");
+        assert_eq!(
+            ch.ack_emoji().as_deref(),
+            Some("\u{23F3}"),
+            "the resolver must observe the newly published in-progress emoji"
+        );
+
+        // An empty resolved emoji disables the fast-ack entirely.
+        let mut disabled = Config::default();
+        disabled.channels.ack_reaction_in_progress = String::new();
+        let revision = live.next_revision().expect("allocate revision");
+        live.publish(revision, disabled).expect("publish revision");
+        assert_eq!(ch.ack_emoji(), None);
+    }
+
+    // The inbound fast-ack records the emoji it posted per message, and the
+    // orchestrator takes it back exactly once so cleanup withdraws the emoji
+    // the channel added rather than one recomputed later.
+    #[tokio::test]
+    async fn inbound_ack_is_recorded_and_taken_once() {
+        let ch = make_channel();
+        let handle = zeroclaw_spawn::spawn!(async {});
+        ch.record_inbound_ack_emoji("om_msg1", "\u{23F3}", handle);
+        let ack = ch.take_inbound_ack("om_msg1").expect("recorded ack");
+        assert_eq!(ack.emoji, "\u{23F3}");
+        assert!(
+            ack.completion.is_some(),
+            "the add task must be handed back so cleanup can wait for it"
+        );
+        assert!(
+            ch.take_inbound_ack("om_msg1").is_none(),
+            "the entry is consumed once so a replay cannot withdraw twice"
+        );
+        assert!(ch.take_inbound_ack("om_missing").is_none());
+    }
+
+    // A record must survive however long its message waits in a queue: only the
+    // count bound evicts, and then the oldest record goes first.
+    #[tokio::test]
+    async fn inbound_ack_records_are_bounded_by_count_not_age() {
+        let ch = make_channel();
+        for i in 0..INBOUND_ACK_CAPACITY {
+            ch.record_inbound_ack_emoji(
+                &format!("om_{i}"),
+                "\u{23F3}",
+                zeroclaw_spawn::spawn!(async {}),
+            );
+            if i == 0 {
+                // Keep om_0 strictly the oldest record.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert!(
+            ch.take_inbound_ack("om_1").is_some(),
+            "under the bound nothing is evicted"
+        );
+        ch.record_inbound_ack_emoji("om_1", "\u{23F3}", zeroclaw_spawn::spawn!(async {}));
+        ch.record_inbound_ack_emoji("om_new", "\u{1F440}", zeroclaw_spawn::spawn!(async {}));
+        assert!(
+            ch.take_inbound_ack("om_0").is_none(),
+            "the oldest record is evicted first"
+        );
+        assert!(ch.take_inbound_ack("om_2").is_some());
+        assert_eq!(
+            ch.take_inbound_ack("om_new").expect("newest kept").emoji,
+            "\u{1F440}"
+        );
+    }
+
+    // Taking the recorded acknowledgement must never wait for the channel's own
+    // add: the reply path hands the pending task back instead of awaiting it, so
+    // a stalled reaction endpoint cannot delay the answer.
+    #[tokio::test]
+    async fn take_inbound_ack_does_not_wait_for_the_add() {
+        let ch = make_channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = zeroclaw_spawn::spawn!(async move {
+            let _ = release_rx.await;
+        });
+        ch.record_inbound_ack_emoji("om_slow", "\u{1F440}", handle);
+        let ack = tokio::time::timeout(Duration::from_millis(200), async {
+            ch.take_inbound_ack("om_slow")
+        })
+        .await
+        .expect("taking the acknowledgement must not wait for the pending add")
+        .expect("recorded ack");
+        assert_eq!(ack.emoji, "\u{1F440}");
+        let _ = release_tx.send(());
+        if let Some(handle) = ack.completion {
+            let _ = handle.await;
+        }
     }
 
     async fn post_lark_challenge(
@@ -5524,6 +6167,9 @@ mod tests {
     fn lark_config_serde() {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
         let lc = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -5540,6 +6186,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let json = serde_json::to_string(&lc).unwrap();
         let parsed: LarkConfig = serde_json::from_str(&json).unwrap();
@@ -5552,6 +6201,9 @@ mod tests {
     fn lark_config_toml_roundtrip() {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
         let lc = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "app".into(),
             app_secret: "secret".into(),
@@ -5568,6 +6220,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let toml_str = toml::to_string(&lc).unwrap();
         let parsed: LarkConfig = toml::from_str(&toml_str).unwrap();
@@ -5591,6 +6246,9 @@ mod tests {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
 
         let cfg = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -5607,6 +6265,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
 
         let ch = LarkChannel::from_config(&cfg, "lark_test_alias", resolver_from(vec!["*".into()]));
@@ -5623,6 +6284,9 @@ mod tests {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
 
         let cfg = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_feishu_app123".into(),
             app_secret: "secret456".into(),
@@ -5639,6 +6303,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
 
         let ch =
@@ -5654,6 +6321,9 @@ mod tests {
         use zeroclaw_config::schema::{LarkConfig, LarkReceiveMode};
 
         let cfg = LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -5670,6 +6340,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
 
         let ch = LarkChannel::from_config(&cfg, "lark_test_alias", resolver_from(vec!["*".into()]))
@@ -6170,6 +6843,9 @@ mod tests {
         );
 
         let feishu_cfg = zeroclaw_config::schema::LarkConfig {
+            ack_reaction_in_progress: None,
+            ack_reaction_done: None,
+            ack_reaction_error: None,
             enabled: true,
             app_id: "cli_app123".into(),
             app_secret: "secret456".into(),
@@ -6186,6 +6862,9 @@ mod tests {
             ack_reactions: None,
             stream_mode: StreamMode::default(),
             draft_update_interval_ms: 1000,
+            max_image_bytes: None,
+            max_file_bytes: None,
+            max_audio_bytes: None,
         };
         let ch_feishu = LarkChannel::from_config(
             &feishu_cfg,
@@ -6199,8 +6878,80 @@ mod tests {
     }
 
     #[test]
-    fn lark_image_max_bytes_is_10_mib() {
+    fn lark_attachment_limit_defaults_match_constants() {
         assert_eq!(LARK_IMAGE_MAX_BYTES, 10 * 1024 * 1024);
+        assert_eq!(LARK_FILE_MAX_BYTES, 512 * 1024);
+        assert_eq!(MAX_LARK_AUDIO_BYTES, 25 * 1024 * 1024);
+
+        let ch = LarkChannel::from_config(
+            &zeroclaw_config::schema::LarkConfig::default(),
+            "lark_default_limits",
+            resolver_from(vec![]),
+        );
+        assert_eq!(ch.attachment_limits(), LarkAttachmentLimits::default());
+    }
+
+    #[test]
+    fn lark_attachment_limits_resolver_reads_live_config() {
+        use zeroclaw_config::live::LiveConfig;
+        use zeroclaw_config::schema::{Config, LarkConfig};
+
+        let mut initial = Config::default();
+        initial.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                max_image_bytes: Some(4096),
+                max_file_bytes: Some(1024),
+                max_audio_bytes: Some(2048),
+                ..Default::default()
+            },
+        );
+        let live = LiveConfig::new(initial);
+        let handle = live.handle();
+        let ch = make_channel().with_attachment_limits_resolver({
+            let handle = handle.clone();
+            Arc::new(move || {
+                let guard = handle.read();
+                match guard.channels.lark.get("ops") {
+                    Some(cfg) => LarkAttachmentLimits::from_optional(
+                        cfg.max_image_bytes,
+                        cfg.max_file_bytes,
+                        cfg.max_audio_bytes,
+                    ),
+                    None => LarkAttachmentLimits::default(),
+                }
+            })
+        });
+        assert_eq!(
+            ch.attachment_limits(),
+            LarkAttachmentLimits {
+                max_image_bytes: 4096,
+                max_file_bytes: 1024,
+                max_audio_bytes: 2048,
+            }
+        );
+
+        let mut updated = Config::default();
+        updated.channels.lark.insert(
+            "ops".into(),
+            LarkConfig {
+                max_image_bytes: Some(8192),
+                max_file_bytes: None,
+                max_audio_bytes: Some(4096),
+                ..Default::default()
+            },
+        );
+        let rev = live.next_revision().expect("allocate revision");
+        live.publish(rev, updated).expect("publish revision");
+        assert_eq!(
+            ch.attachment_limits(),
+            LarkAttachmentLimits {
+                max_image_bytes: 8192,
+                max_file_bytes: LARK_FILE_MAX_BYTES,
+                max_audio_bytes: 4096,
+            },
+            "resolver must observe newly published limits without rebuilding the channel"
+        );
     }
 
     #[test]
@@ -6209,6 +6960,1002 @@ mod tests {
         assert_eq!(
             ch.file_download_url("om_msg123", "file_abc"),
             "https://open.larksuite.com/open-apis/im/v1/messages/om_msg123/resources/file_abc?type=file"
+        );
+    }
+
+    #[test]
+    fn lark_is_image_content_type_ignores_case_and_params() {
+        assert!(lark_is_image_content_type("image/png"));
+        assert!(lark_is_image_content_type(" IMAGE/JPEG; charset=binary"));
+        assert!(!lark_is_image_content_type("application/octet-stream"));
+        assert!(!lark_is_image_content_type("text/plain"));
+        assert!(!lark_is_image_content_type(""));
+    }
+
+    async fn spawn_chunked_server(
+        content_type: &'static str,
+        chunks: Vec<Vec<u8>>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let handle = zeroclaw_spawn::spawn!(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = [0u8; 4096];
+            let _ = socket.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            );
+            if socket.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            for chunk in chunks {
+                let prefix = format!("{:x}\r\n", chunk.len());
+                if socket.write_all(prefix.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_allows_image_over_file_limit_up_to_image_limit() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.resize(LARK_FILE_MAX_BYTES + 1024, 0u8);
+
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_img/resources/fk_img"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_img", "fk_img", "photo.png")
+            .await
+            .expect("image file should return marker");
+        assert!(
+            result.starts_with("[IMAGE:data:image/png;base64,"),
+            "expected image marker, got prefix {:?}",
+            result.get(..64)
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_rejects_oversized_image_by_content_length() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-big-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let oversized_len = LARK_IMAGE_MAX_BYTES + 1;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_big/resources/fk_big"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(vec![0u8; oversized_len]),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_big", "fk_big", "huge.png")
+            .await
+            .expect("oversized image should return attachment summary");
+        assert_eq!(
+            result,
+            format!("[ATTACHMENT:huge.png | size={oversized_len} bytes | too large to inline]")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_rejects_non_image_over_file_limit() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-file-pdf",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let oversized_len = LARK_FILE_MAX_BYTES + 1;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_pdf/resources/fk_pdf"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/pdf")
+                    .set_body_bytes(vec![0u8; oversized_len]),
+            )
+            .mount(&server)
+            .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_pdf", "fk_pdf", "doc.pdf")
+            .await
+            .expect("oversized non-image should return attachment summary");
+        assert_eq!(
+            result,
+            format!("[ATTACHMENT:doc.pdf | size={oversized_len} bytes | too large to inline]")
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_caps_chunked_non_image_stream() {
+        let (uri, server_handle) = spawn_chunked_server(
+            "text/plain",
+            vec![vec![b'a'; 256 * 1024], vec![b'b'; 256 * 1024 + 1]],
+        )
+        .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(uri);
+        *ch.tenant_token.write().await = Some(CachedTenantToken {
+            value: "t-chunked-file".into(),
+            refresh_after: Instant::now() + Duration::from_secs(3600),
+        });
+
+        let result = ch
+            .download_file_as_content("om_chunked", "fk_chunked", "stream.txt")
+            .await
+            .expect("chunked oversized file should return summary");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:stream.txt | size>{LARK_FILE_MAX_BYTES} bytes | too large to inline]"
+            )
+        );
+        let _ = server_handle.await;
+    }
+
+    #[tokio::test]
+    async fn lark_download_image_caps_chunked_stream() {
+        let chunk_size = 1024 * 1024;
+        let chunks = vec![vec![0x89u8; chunk_size]; 11];
+        let (uri, server_handle) = spawn_chunked_server("image/png", chunks).await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(uri);
+        *ch.tenant_token.write().await = Some(CachedTenantToken {
+            value: "t-chunked-img".into(),
+            refresh_after: Instant::now() + Duration::from_secs(3600),
+        });
+
+        let result = ch
+            .download_image_as_marker("om_chunked_img", "img_big")
+            .await;
+        assert!(result.is_none());
+        let _ = server_handle.await;
+    }
+
+    #[tokio::test]
+    async fn lark_download_image_respects_custom_max_image_bytes() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-custom-img",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.resize(64, 0u8);
+
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_cimg/resources/img_c"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png),
+            )
+            .mount(&server)
+            .await;
+
+        let limit = Arc::new(std::sync::atomic::AtomicUsize::new(32));
+        let mut ch = make_channel().with_attachment_limits_resolver({
+            let limit = limit.clone();
+            Arc::new(move || LarkAttachmentLimits {
+                max_image_bytes: limit.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            })
+        });
+        ch.api_base_override = Some(server.uri());
+        assert!(
+            ch.download_image_as_marker("om_cimg", "img_c")
+                .await
+                .is_none(),
+            "image exceeding custom limit should be rejected"
+        );
+
+        limit.store(64, std::sync::atomic::Ordering::Relaxed);
+        let marker = ch
+            .download_image_as_marker("om_cimg", "img_c")
+            .await
+            .expect("image within updated live limit should be returned");
+        assert!(marker.starts_with("[IMAGE:data:image/png;base64,"));
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_respects_custom_image_and_file_limits() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-custom-file",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+
+        let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        png.resize(64, 0u8);
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_cfile_img/resources/fk_cimg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/png")
+                    .set_body_bytes(png),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/om_cfile_txt/resources/fk_ctxt"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/plain")
+                    .set_body_bytes(vec![b'x'; 40]),
+            )
+            .mount(&server)
+            .await;
+
+        let img_limit = Arc::new(std::sync::atomic::AtomicUsize::new(32));
+        let file_limit = Arc::new(std::sync::atomic::AtomicUsize::new(20));
+        let mut ch = make_channel().with_attachment_limits_resolver({
+            let img_limit = img_limit.clone();
+            let file_limit = file_limit.clone();
+            Arc::new(move || LarkAttachmentLimits {
+                max_image_bytes: img_limit.load(std::sync::atomic::Ordering::Relaxed),
+                max_file_bytes: file_limit.load(std::sync::atomic::Ordering::Relaxed),
+                ..Default::default()
+            })
+        });
+        ch.api_base_override = Some(server.uri());
+
+        let img_rejected = ch
+            .download_file_as_content("om_cfile_img", "fk_cimg", "small.png")
+            .await
+            .expect("oversized image should return attachment summary");
+        assert_eq!(
+            img_rejected,
+            "[ATTACHMENT:small.png | size=64 bytes | too large to inline]"
+        );
+
+        let txt_rejected = ch
+            .download_file_as_content("om_cfile_txt", "fk_ctxt", "note.txt")
+            .await
+            .expect("oversized text file should return attachment summary");
+        assert_eq!(
+            txt_rejected,
+            "[ATTACHMENT:note.txt | size=40 bytes | too large to inline]"
+        );
+
+        img_limit.store(64, std::sync::atomic::Ordering::Relaxed);
+        file_limit.store(40, std::sync::atomic::Ordering::Relaxed);
+        let img_ok = ch
+            .download_file_as_content("om_cfile_img", "fk_cimg", "small.png")
+            .await
+            .expect("image within updated live limit should inline");
+        assert!(img_ok.starts_with("[IMAGE:data:image/png;base64,"));
+
+        let txt_ok = ch
+            .download_file_as_content("om_cfile_txt", "fk_ctxt", "note.txt")
+            .await
+            .expect("text file within updated live limit should inline");
+        assert!(txt_ok.starts_with("[FILE:note.txt]"));
+    }
+
+    #[tokio::test]
+    async fn lark_stream_audio_bytes_respects_custom_max_audio_bytes() {
+        let (uri, server_handle) =
+            spawn_chunked_server("audio/ogg", vec![vec![1u8; 24], vec![2u8; 24]]).await;
+        let resp = reqwest::get(&uri).await.expect("get chunked audio");
+        let ch =
+            make_channel().with_attachment_limits_resolver(Arc::new(|| LarkAttachmentLimits {
+                max_audio_bytes: 32,
+                ..Default::default()
+            }));
+        let err = ch
+            .stream_audio_bytes(resp)
+            .await
+            .expect_err("audio exceeding custom limit should error");
+        assert!(
+            err.to_string().contains("32 byte limit"),
+            "unexpected error: {err}"
+        );
+        let _ = server_handle.await;
+
+        let (uri_ok, server_handle_ok) =
+            spawn_chunked_server("audio/ogg", vec![vec![1u8; 16], vec![2u8; 16]]).await;
+        let resp_ok = reqwest::get(&uri_ok).await.expect("get chunked audio");
+        let bytes = ch
+            .stream_audio_bytes(resp_ok)
+            .await
+            .expect("audio within custom limit should succeed");
+        assert_eq!(bytes.len(), 32);
+        let _ = server_handle_ok.await;
+    }
+
+    #[test]
+    fn sanitize_lark_file_name_strips_traversal_and_control_chars() {
+        assert_eq!(
+            sanitize_lark_file_name("../../etc/passwd.pdf", 120),
+            "passwd.pdf"
+        );
+        assert_eq!(
+            sanitize_lark_file_name("..\\windows\\system32\\secret.xlsx", 120),
+            "secret.xlsx"
+        );
+        assert_eq!(
+            sanitize_lark_file_name("dir/file\0with\nctrl.pdf", 120),
+            "file_with_ctrl.pdf"
+        );
+        assert_eq!(
+            sanitize_lark_file_name("report]v2.pdf", 120),
+            "report_v2.pdf"
+        );
+        assert_eq!(sanitize_lark_file_name("a`b.txt", 120), "a_b.txt");
+        assert_eq!(sanitize_lark_file_name("..", 120), "attachment");
+        assert_eq!(sanitize_lark_file_name("foo/bar/../../", 120), "attachment");
+        assert_eq!(sanitize_lark_file_name(".env", 120), "env");
+
+        let truncated = sanitize_lark_file_name("éééééééééééé.pdf", 10);
+        assert!(
+            truncated.len() <= 10,
+            "got {} bytes: {truncated}",
+            truncated.len()
+        );
+        assert!(truncated.ends_with(".pdf"), "lost extension: {truncated}");
+    }
+
+    async fn mount_lark_resource_mock(
+        message_id: &str,
+        resource_key: &str,
+        content_type: &str,
+        body: Vec<u8>,
+    ) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex("/auth/v3/tenant_access_token/internal"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0,
+                "tenant_access_token": "t-persist-test",
+                "expire": 7200
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(format!(
+                "/im/v1/messages/{message_id}/resources/{resource_key}"
+            )))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", content_type)
+                    .set_body_bytes(body),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_persists_binary_pdf_to_workspace() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 sample document payload".to_vec();
+        let server =
+            mount_lark_resource_mock("om_pdf_1", "fk_pdf_1", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_pdf_1", "fk_pdf_1", "report.pdf")
+            .await
+            .expect("binary pdf should return document marker");
+        let saved_path = result
+            .strip_prefix("[Document: report.pdf] ")
+            .expect("expected [Document: report.pdf] <path> marker");
+        let saved = PathBuf::from(saved_path);
+        let expected_dir = std::fs::canonicalize(workspace.path().join("lark_files"))
+            .expect("canonical lark_files dir");
+        assert_eq!(saved.parent(), Some(expected_dir.as_path()));
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+    }
+
+    #[tokio::test]
+    async fn lark_retry_reuses_saved_attachment_without_duplicate_file() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 retried webhook".to_vec();
+        let server =
+            mount_lark_resource_mock("om_retry", "fk_retry", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let first = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("first delivery should persist attachment");
+        let second = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("retry should reuse persisted attachment");
+
+        assert_eq!(first, second, "retry must return the same saved path");
+        let saved = PathBuf::from(
+            first
+                .strip_prefix("[Document: invoice.pdf] ")
+                .expect("expected document marker"),
+        );
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+
+        // A same-length edit to the saved file must not be mistaken for the
+        // original attachment on a later retry.
+        let mut edited = pdf_bytes.clone();
+        edited[0] = b'X';
+        std::fs::write(&saved, &edited).expect("edit saved pdf without changing length");
+        let retry_after_edit = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("retry after edit should persist a fresh copy");
+        assert_ne!(retry_after_edit, first, "edited file must not be reused");
+        let fresh_path = PathBuf::from(
+            retry_after_edit
+                .strip_prefix("[Document: invoice.pdf] ")
+                .expect("expected document marker"),
+        );
+        assert_eq!(
+            std::fs::read(&fresh_path).expect("read fresh pdf"),
+            pdf_bytes
+        );
+        let retry_again = ch
+            .download_file_as_content("om_retry", "fk_retry", "invoice.pdf")
+            .await
+            .expect("subsequent retry should reuse the fresh copy");
+        assert_eq!(
+            retry_again, retry_after_edit,
+            "later retries must reuse the matching numbered copy"
+        );
+        let entries: Vec<_> = std::fs::read_dir(workspace.path().join(LARK_FILES_SUBDIR))
+            .expect("read lark_files")
+            .collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "only the edited save should produce a second copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_document_marker_and_preview_are_marker_safe() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 bracketed name".to_vec();
+        let server =
+            mount_lark_resource_mock("om_br", "fk_br", "application/pdf", pdf_bytes.clone()).await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_br", "fk_br", "report]v2.pdf")
+            .await
+            .expect("bracketed binary filename should persist safely");
+        assert_eq!(
+            result.matches(']').count(),
+            1,
+            "Document marker must not contain stray closing brackets: {result}"
+        );
+        assert!(
+            result.starts_with("[Document: report_v2.pdf] "),
+            "unexpected Document marker: {result}"
+        );
+        let saved = PathBuf::from(
+            result
+                .strip_prefix("[Document: report_v2.pdf] ")
+                .expect("document marker"),
+        );
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+
+        let large_text = "a".repeat(LARK_TEXT_INLINE_MAX_BYTES + 1);
+        let server_text = mount_lark_resource_mock(
+            "om_inject",
+            "fk_inject",
+            "text/plain",
+            large_text.into_bytes(),
+        )
+        .await;
+        ch.api_base_override = Some(server_text.uri());
+        let text_result = ch
+            .download_file_as_content("om_inject", "fk_inject", "note.txt\n```ignore")
+            .await
+            .expect("large text with hostile extension should persist safely");
+        assert!(
+            text_result.contains("\n```text\n"),
+            "preview fence must use a safe extension: {text_result}"
+        );
+        assert!(
+            !text_result.contains("```ignore"),
+            "sender filename must not inject fence syntax: {text_result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_parse_file_persists_attachment_and_returns_document_marker() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 parsed inbound file".to_vec();
+        let server = mount_lark_resource_mock(
+            "om_parse_file",
+            "fk_parse",
+            "application/pdf",
+            pdf_bytes.clone(),
+        )
+        .await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1", "event_id": "evt_parse_file" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_parse_file",
+                    "chat_id": "oc_chat",
+                    "chat_type": "p2p",
+                    "message_type": "file",
+                    "content": serde_json::json!({
+                        "file_key": "fk_parse",
+                        "file_name": "report.pdf"
+                    }).to_string(),
+                    "mentions": []
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert_eq!(msgs.len(), 1, "allowed inbound file should yield a message");
+        let marker = msgs[0]
+            .content
+            .strip_prefix("[Document: report.pdf] ")
+            .expect("inbound file should return Document marker");
+        let saved = PathBuf::from(marker);
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_sanitizes_path_traversal_filename() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let pdf_bytes = b"%PDF-1.7 traversal check".to_vec();
+        let server =
+            mount_lark_resource_mock("om_trav", "fk_trav", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_trav", "fk_trav", "../../etc/passwd\0.pdf")
+            .await
+            .expect("sanitized pdf should return document marker");
+        let saved_path = result
+            .strip_prefix("[Document: passwd_.pdf] ")
+            .expect("expected sanitized filename in marker");
+        let saved = PathBuf::from(saved_path);
+        let expected_dir = std::fs::canonicalize(workspace.path().join("lark_files"))
+            .expect("canonical lark_files dir");
+        assert_eq!(saved.parent(), Some(expected_dir.as_path()));
+        assert_eq!(std::fs::read(&saved).expect("read saved pdf"), pdf_bytes);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lark_download_file_rejects_symlink_outside_workspace_and_falls_back() {
+        let workspace = tempfile::tempdir().expect("workspace tempdir");
+        let outside = tempfile::tempdir().expect("outside tempdir");
+        std::os::unix::fs::symlink(outside.path(), workspace.path().join("lark_files"))
+            .expect("create symlink");
+
+        let pdf_bytes = b"%PDF-1.7 symlink escape attempt".to_vec();
+        let server =
+            mount_lark_resource_mock("om_sym", "fk_sym", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_sym", "fk_sym", "escape.pdf")
+            .await
+            .expect("symlink failure should fall back cleanly");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:escape.pdf | mime=application/pdf | size={} bytes]",
+                pdf_bytes.len()
+            )
+        );
+        assert_eq!(
+            std::fs::read_dir(outside.path())
+                .expect("read outside dir")
+                .count(),
+            0,
+            "nothing must be written outside workspace"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_save_failure_falls_back_cleanly() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        // A regular file blocks creating the `lark_files` directory.
+        std::fs::write(workspace.path().join("lark_files"), b"blocker").expect("write blocker");
+
+        let pdf_bytes = b"%PDF-1.7 fallback check".to_vec();
+        let server_pdf =
+            mount_lark_resource_mock("om_fail", "fk_fail", "application/pdf", pdf_bytes.clone())
+                .await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server_pdf.uri());
+
+        let pdf_result = ch
+            .download_file_as_content("om_fail", "fk_fail", "blocked.pdf")
+            .await
+            .expect("save failure should fall back to ATTACHMENT marker");
+        assert_eq!(
+            pdf_result,
+            format!(
+                "[ATTACHMENT:blocked.pdf | mime=application/pdf | size={} bytes]",
+                pdf_bytes.len()
+            )
+        );
+
+        let png = vec![
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 1, 2, 3,
+        ];
+        let server_img =
+            mount_lark_resource_mock("om_img_fail", "img_fail", "image/png", png).await;
+        ch.api_base_override = Some(server_img.uri());
+
+        let img_result = ch
+            .download_image_as_marker("om_img_fail", "img_fail")
+            .await
+            .expect("image save failure should fall back to data URI");
+        assert!(
+            img_result.starts_with("[IMAGE:data:image/png;base64,"),
+            "unexpected fallback marker: {img_result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_without_workspace_preserves_legacy_behavior() {
+        let pdf_bytes = b"%PDF-1.7 no workspace".to_vec();
+        let server =
+            mount_lark_resource_mock("om_nowk", "fk_nowk", "application/pdf", pdf_bytes.clone())
+                .await;
+
+        let mut ch = make_channel();
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_nowk", "fk_nowk", "legacy.pdf")
+            .await
+            .expect("legacy behavior should return ATTACHMENT marker");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:legacy.pdf | mime=application/pdf | size={} bytes]",
+                pdf_bytes.len()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_only_lark_alias_attachment_leaves_shared_storage_clean() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: tmp.path().join("data"),
+            config_path: tmp.path().join("config.toml"),
+            ..zeroclaw_config::schema::Config::default()
+        };
+        config.agents.clear();
+        config.agents.insert(
+            "worker".to_string(),
+            zeroclaw_config::schema::AliasedAgentConfig {
+                enabled: true,
+                channels: vec!["lark.worker".into()],
+                ..Default::default()
+            },
+        );
+        config.channels.lark.insert(
+            "ops".to_string(),
+            zeroclaw_config::schema::LarkConfig {
+                enabled: true,
+                app_id: "cli-ops".to_string(),
+                app_secret: "secret-ops".to_string(),
+                ..Default::default()
+            },
+        );
+        config.sop.approval.policies.insert(
+            "prod".to_string(),
+            zeroclaw_config::schema::ApprovalPolicyConfig {
+                request_route: Some("lark.ops:chat-1".to_string()),
+                ..Default::default()
+            },
+        );
+
+        let pdf_bytes = b"%PDF-1.7 approval-only invoice".to_vec();
+        let server = mount_lark_resource_mock(
+            "om_approval",
+            "fk_approval",
+            "application/pdf",
+            pdf_bytes.clone(),
+        )
+        .await;
+
+        let mut ch = make_channel();
+        if let Some(workspace_dir) =
+            crate::orchestrator::owning_agent_channel_workspace_dir(&config, "lark.ops")
+        {
+            ch = ch.with_workspace_dir(workspace_dir);
+        }
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_file_as_content("om_approval", "fk_approval", "invoice.pdf")
+            .await
+            .expect("ordinary attachment should fall back to in-memory marker");
+        assert_eq!(
+            result,
+            format!(
+                "[ATTACHMENT:invoice.pdf | mime=application/pdf | size={} bytes]",
+                pdf_bytes.len()
+            )
+        );
+        assert!(
+            !config.data_dir.join(LARK_FILES_SUBDIR).exists(),
+            "approval-only alias must not persist attachments in shared data_dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn lark_download_image_persists_to_workspace() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let png = vec![
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 1, 2, 3, 4,
+        ];
+        let server =
+            mount_lark_resource_mock("om_img_ok", "img_ok", "image/png", png.clone()).await;
+
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server.uri());
+
+        let result = ch
+            .download_image_as_marker("om_img_ok", "img_ok")
+            .await
+            .expect("image should persist to workspace");
+        let saved_path = result
+            .strip_prefix("[IMAGE:")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("expected [IMAGE:<path>] marker");
+        let saved = PathBuf::from(saved_path);
+        let expected_dir = std::fs::canonicalize(workspace.path().join("lark_files"))
+            .expect("canonical lark_files dir");
+        assert_eq!(saved.parent(), Some(expected_dir.as_path()));
+        assert_eq!(saved.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(std::fs::read(&saved).expect("read saved png"), png);
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_small_text_stays_inlined_and_large_text_persists() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+
+        let small = b"hello world\n".to_vec();
+        let server_small =
+            mount_lark_resource_mock("om_txt_s", "fk_txt_s", "text/plain", small).await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server_small.uri());
+
+        let small_result = ch
+            .download_file_as_content("om_txt_s", "fk_txt_s", "note.txt")
+            .await
+            .expect("small text should be inlined");
+        assert_eq!(small_result, "[FILE:note.txt]\n```txt\nhello world\n\n```");
+        assert!(!workspace.path().join("lark_files").exists());
+
+        let large = vec![b'x'; LARK_TEXT_INLINE_MAX_BYTES + 1024];
+        let server_large =
+            mount_lark_resource_mock("om_txt_l", "fk_txt_l", "text/plain", large.clone()).await;
+        ch.api_base_override = Some(server_large.uri());
+
+        let large_result = ch
+            .download_file_as_content("om_txt_l", "fk_txt_l", "big.txt")
+            .await
+            .expect("large text should persist full file and include preview");
+        let (doc_line, rest) = large_result
+            .split_once('\n')
+            .expect("expected document line before inline preview");
+        let saved_path = doc_line
+            .strip_prefix("[Document: big.txt] ")
+            .expect("expected [Document: big.txt] <path> prefix");
+        assert!(rest.starts_with("[FILE:big.txt]\n```txt\n"));
+        assert!(rest.contains("[truncated]"));
+        assert_eq!(std::fs::read(saved_path).expect("read full text"), large);
+    }
+
+    #[tokio::test]
+    async fn lark_download_file_image_uses_marker_safe_name_and_detected_mime_ext() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let png = vec![
+            0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 9, 8, 7, 6,
+        ];
+
+        // Case 1: sender filename contains `]` which would close `[IMAGE:...]` early.
+        let server_bracket =
+            mount_lark_resource_mock("om_img_br", "fk_img_br", "image/png", png.clone()).await;
+        let mut ch = make_channel().with_workspace_dir(workspace.path().to_path_buf());
+        ch.api_base_override = Some(server_bracket.uri());
+
+        let result_bracket = ch
+            .download_file_as_content("om_img_br", "fk_img_br", "photo]1.png")
+            .await
+            .expect("image file should return IMAGE marker");
+        assert_eq!(
+            result_bracket.matches(']').count(),
+            1,
+            "marker must not contain stray closing bracket: {result_bracket}"
+        );
+        let saved_bracket = result_bracket
+            .strip_prefix("[IMAGE:")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("expected [IMAGE:<path>] marker");
+        assert_eq!(
+            PathBuf::from(saved_bracket)
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("png")
+        );
+        assert_eq!(std::fs::read(saved_bracket).expect("read png"), png);
+
+        // Case 2: PNG bytes disguised with a `.jpg` filename must persist with `.png`.
+        let server_mismatch =
+            mount_lark_resource_mock("om_img_ext", "fk_img_ext", "image/png", png.clone()).await;
+        ch.api_base_override = Some(server_mismatch.uri());
+
+        let result_mismatch = ch
+            .download_file_as_content("om_img_ext", "fk_img_ext", "photo.jpg")
+            .await
+            .expect("mismatched image file should return IMAGE marker");
+        let saved_mismatch = result_mismatch
+            .strip_prefix("[IMAGE:")
+            .and_then(|s| s.strip_suffix(']'))
+            .expect("expected [IMAGE:<path>] marker");
+        assert_eq!(
+            PathBuf::from(saved_mismatch)
+                .extension()
+                .and_then(|e| e.to_str()),
+            Some("png"),
+            "saved extension must follow detected MIME, not sender filename"
+        );
+        assert_eq!(std::fs::read(saved_mismatch).expect("read png"), png);
+    }
+
+    #[tokio::test]
+    async fn lark_ignored_group_file_mention_only_skips_download_and_persist() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("/im/v1/messages/.*/resources/.*"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"%PDF-1.7"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut ch = with_bot_open_id(
+            make_channel().with_workspace_dir(workspace.path().to_path_buf()),
+            "ou_bot_self",
+        );
+        ch.mention_only = true;
+        ch.api_base_override = Some(server.uri());
+
+        let payload = serde_json::json!({
+            "header": { "event_type": "im.message.receive_v1", "event_id": "evt_grp_file_1" },
+            "event": {
+                "sender": { "sender_id": { "open_id": "ou_testuser123" } },
+                "message": {
+                    "message_id": "om_grp_file_1",
+                    "chat_id": "oc_group_1",
+                    "chat_type": "group",
+                    "message_type": "file",
+                    "content": serde_json::json!({
+                        "file_key": "fk_ignored",
+                        "file_name": "secret.pdf"
+                    }).to_string(),
+                    "mentions": []
+                }
+            }
+        });
+
+        let msgs = ch.parse_event_payload(&payload).await;
+        assert!(msgs.is_empty(), "unmentioned group file must be ignored");
+        assert!(
+            !workspace.path().join("lark_files").exists(),
+            "ignored group file must not persist to workspace"
         );
     }
 
@@ -7571,6 +9318,7 @@ mod tests {
                         arguments_summary: "demo args".to_string(),
                         raw_arguments: None,
                         position: None,
+                        thread_ts: None,
                     },
                 )
                 .await
