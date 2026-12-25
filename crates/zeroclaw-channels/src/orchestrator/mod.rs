@@ -356,6 +356,37 @@ fn configured_provider_allowed_for_turn(
         || attempt_allowlist.is_none_or(|allowed| allowed.contains(provider_ref))
 }
 
+/// Maximum characters of the raw user message kept as the automatic memory
+/// recall query. A giant attachment preview must never become the raw FTS5
+/// retrieval query; the memory crate also caps/dedupes terms defensively.
+const MAX_MEMORY_RECALL_QUERY_CHARS: usize = 512;
+
+/// Build the automatic memory recall query from a raw turn message: drop
+/// inline attachment markers and the fenced preview body attached to a
+/// `[FILE:...]` marker, collapse whitespace, then cap the length.
+fn memory_recall_query(raw: &str) -> String {
+    static FILE_PREVIEW_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?is)\[\s*FILE\s*:[^\]]*\]\s*```[^\n]*\n.*?```")
+            .expect("file preview regex must compile")
+    });
+    static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(
+                r"(?i)\[\s*(?:IMAGE|PHOTO|DOCUMENT|FILE|VIDEO|AUDIO|VOICE|LOCATION|ATTACHMENT)\s*:[^\]]*\]",
+            )
+            .expect("attachment marker regex must compile")
+        },
+    );
+
+    let without_preview = FILE_PREVIEW_RE.replace_all(raw, " ");
+    let without_markers = ATTACHMENT_MARKER_RE.replace_all(&without_preview, " ");
+    let compact = without_markers
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    truncate_with_ellipsis(&compact, MAX_MEMORY_RECALL_QUERY_CHARS)
+}
+
 fn effort_routing_classification_content(message: &str) -> String {
     static ATTACHMENT_MARKER_RE: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| {
@@ -12333,7 +12364,7 @@ async fn process_channel_message_body(
                 image_cache: None,
                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
                     handle: ctx.memory.as_ref(),
-                    query: msg.content.clone(),
+                    query: memory_recall_query(&msg.content),
                     sessions: memory_sessions.clone(),
                     suppress: !runtime_defaults
                         .config
@@ -62741,6 +62772,42 @@ This is an example JSON object for profile settings."#;
             turns[4].content, "[IMAGE:/tmp/media/current.png] and this?",
             "current turn is never collapsed"
         );
+    }
+
+    #[test]
+    fn memory_recall_query_strips_giant_attachment_preview_and_caps_length() {
+        let repeated = "attachment preview repeated token ".repeat(1500);
+        let raw = format!(
+            "summarize this file\n[Document: notes.txt] /tmp/lark_files/notes.txt\n[FILE:notes.txt]\n```txt\n{repeated}\n```"
+        );
+
+        let query = memory_recall_query(&raw);
+
+        assert!(
+            query.contains("summarize this file"),
+            "user prose must survive: {query}"
+        );
+        assert!(
+            !query.contains("attachment preview repeated token"),
+            "fenced attachment preview body must be stripped: {query}"
+        );
+        assert!(
+            !query.contains("[FILE:") && !query.contains("[Document:"),
+            "attachment markers must be stripped: {query}"
+        );
+        assert!(
+            query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS,
+            "recall query must stay bounded, got {} chars",
+            query.chars().count()
+        );
+    }
+
+    #[test]
+    fn memory_recall_query_caps_plain_oversized_message() {
+        let raw = "word ".repeat(10_000);
+        let query = memory_recall_query(&raw);
+        assert!(query.chars().count() <= MAX_MEMORY_RECALL_QUERY_CHARS);
+        assert!(query.split_whitespace().count() > 0);
     }
 
     #[test]
