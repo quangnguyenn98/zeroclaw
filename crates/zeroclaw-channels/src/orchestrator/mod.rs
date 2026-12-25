@@ -7346,6 +7346,7 @@ async fn run_draft_updater(
     outbound_hooks: Option<Arc<zeroclaw_runtime::hooks::HookRunner>>,
     leak_detection: zeroclaw_config::schema::LeakDetectionConfig,
     outbound_channel: String,
+    tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
     rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     let content_format = outbound_content_format_for_channel(
@@ -7365,6 +7366,7 @@ async fn run_draft_updater(
         outbound_channel,
         None,
         zeroclaw_config::schema::StreamReasoningMode::Off,
+        tool_status_mode,
         rx,
     )
     .await;
@@ -7389,6 +7391,7 @@ async fn run_draft_updater_with_leak_detection(
     outbound_channel: String,
     turn_routing: Option<(tools::TurnRoutingHandle, Option<bool>)>,
     reasoning_mode: zeroclaw_config::schema::StreamReasoningMode,
+    tool_status_mode: zeroclaw_config::schema::ToolStatusMode,
     mut rx: tokio::sync::mpsc::Receiver<zeroclaw_runtime::agent::loop_::DraftEvent>,
 ) {
     use zeroclaw_runtime::agent::loop_::StreamDelta;
@@ -7565,10 +7568,15 @@ async fn run_draft_updater_with_leak_detection(
             // Structured tool events remain visible to ordinary draft
             // consumers through the runtime's conservative legacy renderer.
             // Matrix has its own disclosure policy in
-            // `run_matrix_single_message_draft_updater`.
+            // `run_matrix_single_message_draft_updater`. The user-visible
+            // per-tool start/completion line is part of tool-round progress:
+            // when `tool_status_mode` is `off`, only the internal narration
+            // phase boundary advances and no ⏳/✅ line reaches the draft.
             event @ (StreamDelta::ToolStart { .. } | StreamDelta::ToolComplete { .. }) => {
                 speech_phase_start = accumulated.len();
-                if let Some(text) = event.legacy_status() {
+                if tool_status_mode != zeroclaw_config::schema::ToolStatusMode::Off
+                    && let Some(text) = event.legacy_status()
+                {
                     let visible = sanitize_streaming_draft_text(&text, &known_tool_names);
                     if let Err(e) = channel
                         .update_draft_progress(&reply_target, &draft_id, &visible)
@@ -11623,6 +11631,10 @@ async fn process_channel_message_body(
     // rebuilding the channels. The channels resolve it live as well; this read
     // only decides whether the runtime emits reasoning deltas for the turn.
     let stream_reasoning = stream_reasoning_for_config(&ctx.live_config.read(), &msg);
+    // Tool-round progress (including per-tool start/completion lines) follows
+    // the same canonical live config the tool loop reads at turn start, so a
+    // published change reaches the next draft without rebuilding channels.
+    let tool_status_mode = ctx.live_config.read().channels.tool_status_mode;
     let mut matrix_single_message_typing_scope = if matrix_single_message_streaming {
         target_channel.as_ref().map(|channel| {
             start_matrix_single_message_typing_scope(Arc::clone(channel), msg.reply_target.clone())
@@ -12059,6 +12071,7 @@ async fn process_channel_message_body(
                         outbound_channel,
                         Some(draft_routing),
                         stream_reasoning,
+                        tool_status_mode,
                         rx,
                     )
                     .await;
@@ -12197,7 +12210,7 @@ async fn process_channel_message_body(
         }
     });
     let mut loop_knobs = LoopKnobs {
-        tool_status_mode: ctx.live_config.read().channels.tool_status_mode,
+        tool_status_mode,
         ..LoopKnobs::default()
     };
     if matrix_single_message_streaming {
@@ -32714,7 +32727,7 @@ runtime_profile = "hinted"
     }
 
     #[tokio::test]
-    async fn process_channel_message_off_mode_flushes_narration_before_tool_progress() {
+    async fn process_channel_message_off_mode_flushes_narration_and_suppresses_tool_progress() {
         use zeroclaw_config::schema::ToolStatusMode;
 
         let channel_impl = Arc::new(DraftRecordingChannel {
@@ -32742,27 +32755,72 @@ runtime_profile = "hinted"
         process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
 
         let events = channel_impl.narration_boundary_events.lock().await.clone();
-        let narration_flush = events
-            .iter()
-            .position(|(kind, text)| {
-                *kind == "flush" && text.contains("Понял, запускаю инструмент")
-            })
-            .unwrap_or_else(|| {
-                panic!("off mode must still flush completed pre-tool narration: events={events:?}")
-            });
-        let tool_progress = events
-            .iter()
-            .position(|(kind, text)| *kind == "progress" && text.contains("mock_price"))
-            .unwrap_or_else(|| panic!("tool progress should still be emitted: events={events:?}"));
         assert!(
-            narration_flush < tool_progress,
-            "narration flush ({narration_flush}) must occur before tool progress ({tool_progress}): events={events:?}"
+            events
+                .iter()
+                .any(|(kind, text)| *kind == "flush" && text.contains("Понял, запускаю инструмент")),
+            "off mode must still flush completed pre-tool narration at the narration boundary: events={events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|(kind, text)| *kind == "progress" && text.contains("mock_price")),
+            "off mode must suppress the per-tool start/completion progress line: events={events:?}"
         );
         assert!(
             !events
                 .iter()
                 .any(|(_, text)| text.contains("Got 1 tool call(s)")),
             "off mode must suppress the tool-round status text: events={events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_thinking_mode_flushes_narration_before_tool_progress() {
+        use zeroclaw_config::schema::ToolStatusMode;
+
+        let channel_impl = Arc::new(DraftRecordingChannel {
+            turn_flush_capable: true,
+            ..DraftRecordingChannel::new(false, false)
+        });
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let mut config = zeroclaw_config::schema::Config::default();
+        config.channels.tool_status_mode = ToolStatusMode::Thinking;
+        let runtime_ctx = test_runtime_ctx_with_observer_and_tools(
+            channel,
+            Arc::new(NarratingNativeToolProvider {
+                calls: AtomicUsize::new(0),
+            }),
+            config,
+            zeroclaw_config::schema::AliasedAgentConfig::default(),
+            "test-provider",
+            None,
+            Arc::new(NoopObserver),
+            vec![Box::new(MockPriceTool)],
+        );
+        let mut msg = message_sent_hook_test_message();
+        msg.content = "run the tool".to_string();
+
+        process_channel_message(runtime_ctx, msg, CancellationToken::new()).await;
+
+        let events = channel_impl.narration_boundary_events.lock().await.clone();
+        let narration_flush = events
+            .iter()
+            .position(|(kind, text)| {
+                *kind == "flush" && text.contains("Понял, запускаю инструмент")
+            })
+            .unwrap_or_else(|| {
+                panic!("completed pre-tool narration must flush: events={events:?}")
+            });
+        let tool_progress = events
+            .iter()
+            .position(|(kind, text)| *kind == "progress" && text.contains("mock_price"))
+            .unwrap_or_else(|| {
+                panic!("tool progress should be emitted in thinking mode: events={events:?}")
+            });
+        assert!(
+            narration_flush < tool_progress,
+            "narration flush ({narration_flush}) must occur before tool progress ({tool_progress}): events={events:?}"
         );
     }
 
@@ -37370,6 +37428,7 @@ BTC is currently around $65,000 based on latest tool output."#
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -37418,6 +37477,7 @@ BTC is currently around $65,000 based on latest tool output."#
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -37478,6 +37538,7 @@ BTC is currently around $65,000 based on latest tool output."#
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -37624,6 +37685,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -37697,6 +37759,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -37775,6 +37838,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -37830,6 +37894,7 @@ BTC is currently around $65,000 based on latest tool output."#
             "discord".to_string(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -67830,6 +67895,7 @@ Done."#;
             "telegram".into(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         ));
         for chunk in [
@@ -67887,6 +67953,7 @@ Done."#;
             "telegram".into(),
             Some((draft_routing, None)),
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         ));
         for (arguments, allowed, forced) in [
@@ -67963,6 +68030,7 @@ Done."#;
                 hooks,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 String::new(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -68019,6 +68087,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             String::new(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -68290,6 +68359,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -68372,6 +68442,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -68464,6 +68535,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -68537,6 +68609,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -68610,6 +68683,7 @@ Done."#;
                 String::new(),
                 None,
                 zeroclaw_config::schema::StreamReasoningMode::Off,
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -68724,6 +68798,7 @@ Done."#;
                 String::new(),
                 None,
                 zeroclaw_config::schema::StreamReasoningMode::Off,
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -68842,6 +68917,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -68995,6 +69071,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69084,6 +69161,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69171,6 +69249,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             String::new(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69179,6 +69258,73 @@ Done."#;
             channel_impl.progress_messages.lock().await.as_slice(),
             ["⏳ shell: pwd".to_string(), "✅ shell (2s)".to_string()],
             "ordinary draft channels preserve the established structured-tool presentation"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_updater_off_mode_suppresses_tool_progress_on_single_draft_stream() {
+        use zeroclaw_runtime::agent::loop_::StreamDelta;
+
+        // Lark's `stream_mode = "partial"` is a single editable-card draft:
+        // it supports draft updates but not multi-message streaming or turn
+        // flush narration, and both `update_draft` and `update_draft_progress`
+        // land on the same card. `off` must keep the per-tool ⏳/✅ line off
+        // that card without disturbing the accumulated narration.
+        let channel_impl = Arc::new(DraftRecordingChannel::new(false, false));
+        let channel: Arc<dyn Channel> = channel_impl.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tx.send(StreamDelta::Text("Summarizing the file.".to_string()))
+            .await
+            .unwrap();
+        tx.send(StreamDelta::ToolStart {
+            tool: "shell".to_string(),
+            arguments: Arc::new(serde_json::json!({"command": "pwd"})),
+            tool_provenance: None,
+        })
+        .await
+        .unwrap();
+        tx.send(StreamDelta::ToolComplete {
+            tool: "shell".to_string(),
+            arguments: Arc::new(serde_json::json!({"command": "pwd"})),
+            tool_provenance: None,
+            secs: 2,
+            success: true,
+            error: None,
+        })
+        .await
+        .unwrap();
+        tx.send(StreamDelta::Text("\nDone.".to_string()))
+            .await
+            .unwrap();
+        drop(tx);
+
+        run_draft_updater(
+            channel,
+            "chat-1".to_string(),
+            "draft-1".to_string(),
+            no_tools(),
+            false,
+            None,
+            zeroclaw_config::schema::LeakDetectionConfig::default(),
+            "lark".to_string(),
+            zeroclaw_config::schema::ToolStatusMode::Off,
+            rx,
+        )
+        .await;
+
+        assert!(
+            channel_impl.progress_messages.lock().await.is_empty(),
+            "off mode must render no per-tool start/completion progress on a single-draft stream"
+        );
+        assert_eq!(
+            channel_impl
+                .draft_updates
+                .lock()
+                .await
+                .last()
+                .map(String::as_str),
+            Some("Summarizing the file.\nDone."),
+            "the single draft must carry the accumulated narration, not the tool line"
         );
     }
 
@@ -69213,6 +69359,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Full,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69268,6 +69415,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Off,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69315,6 +69463,7 @@ Done."#;
             String::new(),
             None,
             zeroclaw_config::schema::StreamReasoningMode::Full,
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69393,6 +69542,7 @@ Done."#;
                 None,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 String::new(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -69464,6 +69614,7 @@ Done."#;
                 None,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 String::new(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -69522,6 +69673,7 @@ Done."#;
                 None,
                 zeroclaw_config::schema::LeakDetectionConfig::default(),
                 "telegram.test".to_string(),
+                zeroclaw_config::schema::ToolStatusMode::Thinking,
                 rx,
             )
             .await;
@@ -69577,6 +69729,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             "telegram.test".to_string(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
@@ -69621,6 +69774,7 @@ Done."#;
             None,
             zeroclaw_config::schema::LeakDetectionConfig::default(),
             String::new(),
+            zeroclaw_config::schema::ToolStatusMode::Thinking,
             rx,
         )
         .await;
