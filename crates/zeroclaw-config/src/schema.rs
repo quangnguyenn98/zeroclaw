@@ -7885,6 +7885,12 @@ pub struct LocalWhisperTranscriptionProviderConfig {
     /// Request timeout in seconds.
     #[serde(default = "default_local_whisper_timeout_secs")]
     pub timeout_secs: u64,
+    /// Normalize audio with ffmpeg (`loudnorm`, 16 kHz mono WAV) before upload.
+    /// Helps quiet recordings that otherwise fail server-side voice activity
+    /// detection. Requires `ffmpeg` on `PATH`; if it is unavailable or fails,
+    /// the original audio is sent unchanged. Default: `false`.
+    #[serde(default)]
+    pub normalize_audio: bool,
 }
 
 // `#[derive(Default)]` would leave `max_audio_bytes = 0` and `timeout_secs = 0`
@@ -7927,6 +7933,7 @@ impl Default for LocalWhisperTranscriptionProviderConfig {
             model: None,
             max_audio_bytes: default_local_whisper_max_audio_bytes(),
             timeout_secs: default_local_whisper_timeout_secs(),
+            normalize_audio: false,
         }
     }
 }
@@ -8086,6 +8093,12 @@ pub struct LocalWhisperConfig {
     /// Request timeout in seconds. Defaults to 300 (large files on local GPU).
     #[serde(default = "default_local_whisper_timeout_secs")]
     pub timeout_secs: u64,
+    /// Normalize audio with ffmpeg (`loudnorm`, 16 kHz mono WAV) before upload.
+    /// Helps quiet recordings that otherwise fail server-side voice activity
+    /// detection. Requires `ffmpeg` on `PATH`; if it is unavailable or fails,
+    /// the original audio is sent unchanged. Default: `false`.
+    #[serde(default)]
+    pub normalize_audio: bool,
 }
 
 fn default_local_whisper_max_audio_bytes() -> usize {
@@ -8115,6 +8128,7 @@ impl Default for LocalWhisperConfig {
             model: None,
             max_audio_bytes: default_local_whisper_max_audio_bytes(),
             timeout_secs: default_local_whisper_timeout_secs(),
+            normalize_audio: false,
         }
     }
 }
