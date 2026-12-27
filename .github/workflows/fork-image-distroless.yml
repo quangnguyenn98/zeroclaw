@@ -1,9 +1,11 @@
 name: Fork Image Distroless (rudderfish)
 
-# Builds the default distroless Dockerfile (linux/arm64) and pushes to
+# Builds the default distroless Dockerfile for linux/amd64 and linux/arm64 on
+# separate runners (bounded memory/disk and parallel wall-clock time), then
+# merges both per-arch digests into a single multi-arch manifest index pushed to
 # ghcr.io/<owner>/zeroclaw. This is the shell-free runtime variant; the Debian
 # image remains built by fork-image.yml.
-# Trigger: push a tag like v0.9.1-rudderfish-dist.1, or run manually.
+# Trigger: push a tag like v0.9.1-rudderfish-dist.3, or run manually.
 on:
   push:
     tags:
@@ -11,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Image tag (e.g. v0.9.1-rudderfish-dist.1)"
+        description: "Image tag (e.g. v0.9.1-rudderfish-dist.3)"
         required: true
         type: string
 
@@ -27,36 +29,53 @@ env:
 
 jobs:
   build:
-    # Cross-build arm64 from the amd64 hosted runner, matching upstream
-    # docker-publish: Dockerfile's builder stage runs on $BUILDPLATFORM and
-    # cross-compiles to TARGETARCH.
+    name: Build (${{ matrix.arch }})
+    # Dockerfile's builder stage runs on $BUILDPLATFORM (amd64 on ubuntu-latest)
+    # and cross-compiles to TARGETARCH, matching upstream docker-publish.
+    # Splitting arches across runners prevents fat-LTO / disk exhaustion and
+    # cuts wall-clock time roughly in half.
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+          - platform: linux/arm64
+            arch: arm64
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Resolve tags
+      - name: Resolve image metadata
         id: meta
         shell: bash
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          tag="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            tag="${DISPATCH_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -z "${tag}" || "${tag}" =~ [[:space:]] ]]; then
+            echo "::error::Invalid image tag: '${tag}'" >&2
+            exit 1
+          fi
           sha="$(git rev-parse --short=12 HEAD)"
           {
             echo "image=ghcr.io/${owner}/zeroclaw"
+            echo "tag=${tag}"
             echo "sha=${sha}"
-            echo "tags<<EOF"
-            echo "ghcr.io/${owner}/zeroclaw:${tag}"
-            echo "ghcr.io/${owner}/zeroclaw:sha-${sha}"
-            echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
       # Fat-LTO link of the full dist feature set can exhaust the hosted
-      # runner's memory when cross-compiling arm64; use upstream's bounded swap.
+      # runner's memory; use upstream's bounded swap helper on each arch runner.
       - name: Prepare bounded build memory
         id: dist_memory
         timeout-minutes: 5
@@ -69,7 +88,7 @@ jobs:
             [worker.oci]
               max-parallelism = 1
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -78,18 +97,39 @@ jobs:
       # No ZEROCLAW_CARGO_FLAGS override: Dockerfile's generated default already
       # includes channel-lark, channel-telegram, gateway,
       # observability-prometheus, agent-runtime, and whatsapp-web.
-      - name: Build and push
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
         with:
           context: .
           file: Dockerfile
-          platforms: linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             ZEROCLAW_BUILD_ID=${{ steps.meta.outputs.sha }}
-          cache-from: type=gha,scope=fork-distroless-arm64
-          cache-to: type=gha,scope=fork-distroless-arm64,mode=max,ignore-error=true
+          cache-from: type=gha,scope=fork-distroless-${{ matrix.arch }}
+          cache-to: type=gha,scope=fork-distroless-${{ matrix.arch }},mode=max,ignore-error=true
+
+      - name: Export digest
+        shell: bash
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid digest output: '${DIGEST}'" >&2
+            exit 1
+          fi
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Release build memory
         if: always()
@@ -98,3 +138,114 @@ jobs:
           ZC_DIST_SWAP_FILE: ${{ steps.dist_memory.outputs.swap_file }}
           ZC_DIST_SWAP_IDENTITY: ${{ steps.dist_memory.outputs.swap_identity }}
         run: bash scripts/ci/dist_runner_memory.sh cleanup
+
+  merge:
+    name: Merge multi-arch manifest
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Resolve image metadata
+        id: meta
+        shell: bash
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            tag="${DISPATCH_TAG}"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if [[ -z "${tag}" || "${tag}" =~ [[:space:]] ]]; then
+            echo "::error::Invalid image tag: '${tag}'" >&2
+            exit 1
+          fi
+          sha="$(git rev-parse --short=12 HEAD)"
+          {
+            echo "image=ghcr.io/${owner}/zeroclaw"
+            echo "tag=${tag}"
+            echo "sha=${sha}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download digests
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push manifest list
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sources=()
+          for file in /tmp/digests/*; do
+            hex="$(basename "$file")"
+            if [[ ! "$hex" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Unexpected digest artifact filename: ${hex}" >&2
+              exit 1
+            fi
+            sources+=("${IMAGE}@sha256:${hex}")
+          done
+          if (( ${#sources[@]} != 2 )); then
+            echo "::error::Expected 2 platform digests, found ${#sources[@]}" >&2
+            exit 1
+          fi
+          docker buildx imagetools create \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:sha-${SHA}" \
+            "${sources[@]}"
+
+      - name: Inspect and verify multi-arch manifest
+        shell: bash
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ref="${IMAGE}:${TAG}"
+          docker buildx imagetools inspect "${ref}"
+          raw="$(docker buildx imagetools inspect --raw "${ref}")"
+          for expected in "linux/amd64" "linux/arm64"; do
+            found="$(jq -r '[.manifests[]?.platform | select(.os != null and .architecture != null) | "\(.os)/\(.architecture)"] | index($p) != null' --arg p "${expected}" <<< "${raw}")"
+            if [[ "${found}" != "true" ]]; then
+              echo "::error::Platform ${expected} missing from ${ref}" >&2
+              exit 1
+            fi
+          done
+          digest="$(docker buildx imagetools inspect "${ref}" | awk '/^Digest:/ { print $2; exit }')"
+          if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not determine final manifest digest for ${ref}" >&2
+            exit 1
+          fi
+          {
+            echo "### Multi-arch distroless image published"
+            echo ""
+            echo "- Tag: \`${ref}\`"
+            echo "- Commit tag: \`${IMAGE}:sha-${SHA}\`"
+            echo "- Digest: \`${digest}\`"
+            echo "- Platforms: \`linux/amd64\`, \`linux/arm64\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "Published ${ref} (${digest})"
