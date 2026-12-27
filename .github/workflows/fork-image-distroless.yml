@@ -226,7 +226,8 @@ jobs:
         run: |
           set -euo pipefail
           ref="${IMAGE}:${TAG}"
-          docker buildx imagetools inspect "${ref}"
+          inspect="$(docker buildx imagetools inspect "${ref}")"
+          printf '%s\n' "${inspect}"
           raw="$(docker buildx imagetools inspect --raw "${ref}")"
           for expected in "linux/amd64" "linux/arm64"; do
             found="$(jq -r '[.manifests[]?.platform | select(.os != null and .architecture != null) | "\(.os)/\(.architecture)"] | index($p) != null' --arg p "${expected}" <<< "${raw}")"
@@ -235,7 +236,7 @@ jobs:
               exit 1
             fi
           done
-          digest="$(docker buildx imagetools inspect "${ref}" | awk '/^Digest:/ { print $2; exit }')"
+          digest="$(awk '/^Digest:/ && !seen { print $2; seen = 1 }' <<< "${inspect}")"
           if [[ ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::Could not determine final manifest digest for ${ref}" >&2
             exit 1
