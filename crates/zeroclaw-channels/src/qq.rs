@@ -196,6 +196,16 @@ fn parse_qq_attachment_markers(content: &str) -> (String, Vec<QQMediaAttachment>
     (cleaned.trim().to_string(), attachments)
 }
 
+/// The text and media markers to send for `message`. With inline attachments
+/// off, the content is sent as written and no marker is taken from it.
+fn qq_outbound_parts(message: &SendMessage) -> (String, Vec<QQMediaAttachment>) {
+    if message.inline_attachments {
+        parse_qq_attachment_markers(&message.content)
+    } else {
+        (message.content.clone(), Vec::new())
+    }
+}
+
 /// Infer attachment type marker from content_type or filename.
 fn infer_attachment_marker(content_type: &str, filename: &str) -> &'static str {
     let ct = content_type.to_ascii_lowercase();
@@ -1344,7 +1354,7 @@ impl Channel for QQChannel {
     }
 
     async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
-        let (cleaned_text, attachments) = parse_qq_attachment_markers(&message.content);
+        let (cleaned_text, attachments) = qq_outbound_parts(message);
 
         if attachments.is_empty() {
             // No media markers — send as markdown (original path)
@@ -2148,6 +2158,22 @@ allowed_users = ["user1"]
     }
 
     #[test]
+    fn qq_outbound_parts_without_inline_attachments_keeps_markers_as_text() {
+        let content = "Hello [IMAGE:/etc/passwd] world [FILE:https://x/y.zip]";
+
+        let (text, atts) = qq_outbound_parts(&SendMessage::new(content, "user:1"));
+        assert_eq!(text, "Hello  world");
+        assert_eq!(atts.len(), 2);
+
+        for content in [content, "[image:/a.png]", "[VOICE:/a.silk]"] {
+            let message = SendMessage::new(content, "user:1").with_inline_attachments(false);
+            let (text, atts) = qq_outbound_parts(&message);
+            assert_eq!(text, content);
+            assert!(atts.is_empty(), "{content}");
+        }
+    }
+
+    #[test]
     fn test_parse_qq_markers_case_insensitive() {
         let (_, atts) = parse_qq_attachment_markers("[image:/a.png]");
         assert_eq!(atts.len(), 1);
@@ -2372,6 +2398,7 @@ allowed_users = ["user1"]
                 bearer_token: Some("test_token".to_string()),
                 max_audio_bytes: 25_000_000,
                 timeout_secs: 300,
+                normalize_audio: false,
             }),
             transcribe_non_ptt_audio: false,
         }
